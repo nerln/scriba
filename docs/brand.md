@@ -8,8 +8,9 @@ the whole job of the tool and the one thing it does that a transcription app doe
 not. So the mark is that punctuation rather than a picture of sound.
 
 `docs/img/mark.svg` is the drawing. `macapp/Tools/make-icon.swift` is the same
-drawing in Core Graphics, which builds the application icon; the site header and
-the favicon carry it inline. Change the SVG and change those two with it.
+drawing in Core Graphics, which builds the application icon; the favicon of the <!-- stylecheck: allow -->
+site carries it inline. Change the SVG and change those two with it. The page itself
+has the name with its colon, as large as the headline, and no mark beside it.
 
 Two things were tried and rejected, and both are easy to fall back into.
 
@@ -35,6 +36,23 @@ dead next to them.
 Amber is the accent and it is spent carefully: it marks the thing being said, or
 the one control that matters on a screen. Used on everything it stops meaning
 anything.
+
+A colon is amber when the sentence after it belongs to somebody. After `Voice 1` it
+is grey, and it turns amber when the voice gets a name.
+
+The page and the film are lit, and their colours are those of a room at night: ink with
+a cool side, `#07080D` going to `#202C50`, and one amber light, `#FFB45A` at its heart.
+The light is the colon. There is one on a screen, and it is where somebody is speaking.
+
+## Type
+
+Atkinson Hyperlegible Next, one variable file in `docs/font` (SIL Open Font License
+1.1), drawn so that no letter is taken for another. Weight and size make the
+hierarchy. Monospace is for commands and for nothing else.
+
+Its zero has a slash through it and there is no other in the file, which makes the minutes
+look like code. The ten digits come from Hanken Grotesk instead (same licence), at 96% of
+their size, which is where the two typefaces have capitals of one height.
 
 ## The name
 
