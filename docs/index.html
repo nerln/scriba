@@ -3,14 +3,44 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>scriba: transcripts that know who is talking</title>
-<meta name="description" content="Give it a recording of a conversation and it hands back a document that says who said what, with the names on the lines. Name a voice once and later recordings come back already named. Runs on your own machine.">
-<meta property="og:title" content="scriba">
-<meta property="og:description" content="Transcripts that know who is talking. Learns a voice the first time you name it, and runs entirely on your own machine.">
-<meta property="og:image" content="https://nerln.github.io/scriba/img/04-who-is-speaking.png">
+<title>scriba: local transcription with speaker names for Mac</title>
+<meta name="description" content="Transcribe recordings on your Mac and see who said what. Name a voice once and later recordings arrive with it filled in. Free, and no audio leaves your Mac.">
+<meta property="og:title" content="scriba: local transcription with speaker names for Mac">
+<meta property="og:description" content="Transcribe recordings on your Mac and see who said what. Name a voice once and later recordings arrive with it filled in. Free, and no audio leaves your Mac.">
+<meta property="og:url" content="https://nerln.github.io/scriba/">
+<meta property="og:image" content="https://nerln.github.io/scriba/img/preview.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The Scriba window with two speakers, each with a name, and a quote from each">
 <meta property="og:type" content="website">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="canonical" href="https://nerln.github.io/scriba/">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "scriba",
+  "description": "Transcribe recordings on your Mac and see who said what. Name a voice once and later recordings arrive with it filled in. Free, and no audio leaves your Mac.",
+  "url": "https://nerln.github.io/scriba/",
+  "image": "https://nerln.github.io/scriba/img/preview.png",
+  "applicationCategory": "MultimediaApplication",
+  "operatingSystem": "macOS 14 or later, Apple Silicon",
+  "softwareRequirements": "Python 3.10 or newer, ffmpeg, a Hugging Face account",
+  "installUrl": "https://github.com/nerln/scriba#install",
+  "license": "https://github.com/nerln/scriba/blob/main/LICENSE",
+  "isAccessibleForFree": true,
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "EUR"
+  },
+  "author": {
+    "@type": "Person",
+    "name": "Eugenio Nerelli",
+    "url": "https://nerln.github.io/"
+  }
+}
+</script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%230E0D0C'/><g fill='%23E0A458'><circle cx='20' cy='29' r='4'/><circle cx='20' cy='39' r='4'/></g><g fill='%23EDE8DE'><rect x='32' y='25' width='20' height='6' rx='3'/><rect x='32' y='37' width='13' height='6' rx='3'/></g></svg>">
 
 <style>
@@ -765,6 +795,7 @@ scriba memos <span class="p">--once</span></pre>
         </svg>
         scriba
       </div>
+      Made by <a href="https://nerln.github.io/">Eugenio Nerelli</a>.
       <a href="https://github.com/nerln/scriba/blob/main/LICENSE">Freeware</a>, all rights reserved. Built on
       <a href="https://github.com/m-bain/whisperX">whisperX</a> and
       <a href="https://github.com/pyannote/pyannote-audio">pyannote</a>.
