@@ -80,17 +80,19 @@
   --amber-ink: #1A1006;
   --bare: #949CB3;
 
-  --gutter: clamp(1.25rem, 4.2vw, 6rem);
-  --wide: calc(min(100vw, 118rem) - 2 * var(--gutter));
+  /* One column in the middle, 70rem at most, and never less than 7.5% of the screen free on each side. */
+  --gutter: max(1.75rem, 7.5vw, (100vw - 70rem) / 2);
+  --wide: calc(100vw - 2 * var(--gutter));
   --who: calc(var(--wide) * 0.158);
   --gap: calc(var(--wide) * 0.019);
+  --text-room: calc(var(--wide) - var(--who) - var(--gap));
   --title: calc(var(--wide) * 0.107);
   --answer: calc(var(--wide) * 0.077);
-  --speech: clamp(1.25rem, 0.8rem + 0.78vw, 1.75rem);
-  --note: clamp(1.0625rem, 0.9rem + 0.32vw, 1.375rem);
+  --speech: clamp(1.25rem, 0.8rem + 0.78vw, 1.4375rem);
+  --note: clamp(1.0625rem, 0.9rem + 0.32vw, 1.1875rem);
 }
-@media (max-width: 1099px) { :root { --who: 10.2rem; --gap: 1.1rem; --title: min(9.6vw, 8.4rem); --answer: 7.2vw; } }
-@media (max-width: 699px) { :root { --title: 12.5vw; --answer: 11vw; --gap: 0.6rem; --who: 9rem; } }
+@media (max-width: 1099px) { :root { --who: 10.2rem; --gap: 1.1rem; --title: calc(var(--text-room) * 0.138); --answer: calc(var(--text-room) * 0.098); } }
+@media (max-width: 699px) { :root { --title: calc(var(--wide) * 0.139); --answer: calc(var(--wide) * 0.1225); --gap: 0.6rem; --who: 9rem; } }
 
 *, *::before, *::after { box-sizing: border-box; }
 html { background: var(--ink); -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
@@ -161,12 +163,13 @@ html:not(.ready) #light { display: none; }
 .colon::before { top: 0.29em; } .colon::after { top: 0.63em; }
 .bare .colon::before, .bare .colon::after { background: var(--bare); box-shadow: none; }
 
-.you { font-size: clamp(1.25rem, 0.9rem + 0.95vw, 1.9rem); line-height: 1.3; font-weight: 600; color: #DCE1EC; }
+.you { font-size: clamp(1.25rem, 0.9rem + 0.95vw, 1.625rem); line-height: 1.3; font-weight: 600; color: #DCE1EC; }
 .scriba { font-weight: 800; letter-spacing: -0.024em; line-height: 0.95; }
 .scriba > .who { font-size: calc(var(--who) / 3.28); letter-spacing: -0.015em; white-space: nowrap; }
 h1.scriba { font-size: var(--title); }
 h2.scriba, p.scriba { font-size: var(--answer); }
 .says { text-wrap: balance; }
+.line { display: block; }
 @media (min-width: 1100px) { .long > .says { font-size: 0.83em; white-space: nowrap; } }
 .note { color: var(--dim); text-wrap: pretty; }
 .note b { color: var(--text); font-weight: 650; }
@@ -182,7 +185,7 @@ nav a { display: inline-flex; align-items: center; justify-content: flex-end; mi
 h1.scriba { margin-top: clamp(0.4rem, 0.9vw, 1rem); margin-left: 0; }
 .lede { margin-top: clamp(1.1rem, 1.7vw, 2rem); }
 .lede > div { display: flex; flex-wrap: wrap; gap: 0.5rem 3rem; align-items: baseline; justify-content: space-between; }
-.lede .note { flex: 1 1 30rem; max-width: 38em; font-size: clamp(1.125rem, 0.95rem + 0.55vw, 1.5625rem); line-height: 1.4; }
+.lede .note { flex: 1 1 30rem; max-width: 38em; font-size: clamp(1.125rem, 0.95rem + 0.55vw, 1.3125rem); line-height: 1.4; }
 .lede a { white-space: nowrap; display: inline-flex; align-items: center; min-height: 44px; font-weight: 600; }
 
 /* Files waiting in the dark behind the first line, as at the start of the film. */
@@ -232,7 +235,7 @@ button.at { min-height: 44px; min-width: 44px; margin-block: -0.6rem; text-align
 .who input { width: 100%; min-width: 0; height: 44px; margin-block: -0.35rem; padding: 0 0.6rem; text-align: right; font-weight: 750; color: var(--text); background: rgba(8, 10, 18, 0.72); border: 1.5px solid var(--edge); border-radius: 10px; }
 .who input::placeholder { color: var(--dim); opacity: 1; font-weight: 500; }
 .who input:focus { outline: 2px solid var(--amber); outline-offset: 0; }
-@media (min-width: 700px) and (max-width: 1360px) { .turns .who input { padding-inline: 0.3rem; font-size: 0.86em; } }
+@media (min-width: 700px) { .turns .who input { padding-inline: 0.3rem; font-size: 0.86em; } }
 .w { cursor: pointer; border-radius: 0.3em; transition: color 0.1s, background-color 0.22s, box-shadow 0.35s; }
 @media (hover: hover) { .w:hover { background: rgba(168, 182, 224, 0.2); } }
 .w.lit { color: var(--amber-ink); background: #FFBE6C; box-shadow: 0 0 0 0.1em #FFBE6C, 0 0 1.1em 0.1em rgba(255, 146, 52, 0.75); transition: none; }
@@ -252,7 +255,7 @@ html:not(.ready) .live-only { display: none; }
 
 /* === maybe ============================================================== */
 
-.pill { display: inline-block; border-radius: 999px; padding: 0.13em 0.52em 0.2em; font-size: calc(var(--wide) * 0.127); font-weight: 800; letter-spacing: -0.026em; line-height: 1; white-space: nowrap; text-align: center; transition: transform 0.5s cubic-bezier(0.2, 1.4, 0.4, 1), opacity 0.4s; }
+.pill { display: inline-block; border-radius: 999px; padding: 0.13em 0.52em 0.2em; font-size: calc(var(--text-room) * 0.151); font-weight: 800; letter-spacing: -0.026em; line-height: 1; white-space: nowrap; text-align: center; transition: transform 0.5s cubic-bezier(0.2, 1.4, 0.4, 1), opacity 0.4s; }
 .pill::before { padding: 3px; background: linear-gradient(170deg, rgba(206, 217, 255, 0.95), rgba(168, 182, 224, 0.35) 42%, rgba(255, 184, 104, 0.85) 78%, #FFD49A); }
 .pill::after { content: ""; position: absolute; inset: 9px; border-radius: inherit; border: 1.5px solid rgba(220, 228, 255, 0.34); border-bottom-color: rgba(255, 196, 128, 0.6); pointer-events: none; }
 .pill em { font-style: normal; color: #FFBC6A; background: linear-gradient(180deg, #FFD6A2, #FFA94E); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; padding-inline: 0.04em; margin-inline: -0.04em; }
@@ -285,11 +288,11 @@ html:not(.ready) .live-only { display: none; }
 .stage { pointer-events: none; }
 .play3d .stage { height: 215vh; margin-block: -13vh -14vh; padding-top: 0; }
 .play3d .pin { position: sticky; top: 0; height: 100vh; height: 100svh; overflow: hidden; margin-inline: calc(-1 * var(--gutter)); padding-inline: var(--gutter); }
-.play3d .stage .say { position: absolute; left: var(--gutter); top: 50%; width: calc(var(--who) + var(--gap) + var(--wide) * 0.36); margin: 0; will-change: transform, opacity; }
-.play3d .stage .say .says { font-size: calc(var(--wide) * 0.063); }
-.play3d .stage .note { max-width: 24em; }
+.play3d .stage .say { position: absolute; left: var(--gutter); top: 50%; width: calc(var(--who) + var(--gap) + var(--wide) * 0.31); margin: 0; will-change: transform, opacity; }
+.play3d .stage .say .says { font-size: calc(var(--wide) * 0.057); }
+.play3d .stage .note { max-width: 16.5em; }
 .play3d .stage .space + .say { margin: 0; }
-.play3d .space { position: absolute; margin: 0; left: calc(var(--gutter) + var(--wide) * 0.52); top: 50%; width: calc(var(--wide) * 0.68); transform: translateY(-50%); perspective: calc(var(--wide) * 1.25); perspective-origin: 12% 42%; }
+.play3d .space { position: absolute; margin: 0; left: calc(var(--gutter) + var(--wide) * 0.5); top: 50%; width: calc(var(--wide) * 0.52); transform: translateY(-50%); perspective: calc(var(--wide) * 1.25); perspective-origin: 12% 42%; }
 .play3d .flat { display: none; }
 .play3d .win, .play3d .set { transform-style: preserve-3d; }
 .set { position: absolute; inset: 0; }
@@ -316,26 +319,24 @@ html:not(.ready) .live-only { display: none; }
 
 /* === film, install ====================================================== */
 
-.pair { display: grid; grid-template-columns: var(--who) minmax(0, 0.72fr) minmax(0, 1fr); column-gap: var(--gap); align-items: center; }
-.pair > :first-child { grid-column: 1 / 3; }
-.pair .says { font-size: calc(var(--wide) * 0.055); white-space: nowrap; }
-.poster { padding: 0.6rem; border-radius: 26px; }
+.poster { padding: 0.6rem; margin: clamp(1.5rem, 2.2vw, 2.25rem) 0 0 calc(var(--who) + var(--gap)); border-radius: 26px; }
 .poster video { border-radius: 18px; aspect-ratio: 16 / 9; }
 .note.wide { max-width: 44em; }
 .terminal { padding: 0.9rem 2rem 1.1rem; margin: 1.3rem 0 0 calc(var(--who) + var(--gap)); }
-.terminal li { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); column-gap: 2.5rem; align-items: baseline; padding-block: 0.75rem; }
+.terminal li { padding-block: 0.9rem; }
+.terminal .note { max-width: 44em; margin-top: 0.2rem; }
 .terminal li + li { border-top: 1px solid rgba(168, 182, 224, 0.16); }
 pre { font: 400 max(1.0625rem, var(--note) * 0.9)/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: #E8ECF8; }
 .go { display: inline-flex; align-items: center; min-height: 58px; padding: 0.5rem 2rem; border-radius: 999px; background: linear-gradient(180deg, #FFCB88, #F0A04A); color: var(--amber-ink); font-weight: 750; font-size: 1.15em; text-decoration: none; box-shadow: 0 0 2.2rem rgba(255, 160, 70, 0.35), inset 0 1px 0 rgba(255, 244, 222, 0.8); }
 .out { display: flex; flex-wrap: wrap; gap: 1rem 2.5rem; align-items: center; margin-top: 1.5rem; }
-.out .note { flex: 1 1 24rem; }
+.out .note { flex: 1 1 24rem; text-wrap: balance; }
 
 /* === the end ============================================================ */
 
 .end { position: relative; padding-top: clamp(5rem, 9vw, 10rem); }
 .word { font-size: calc(var(--wide) / 3.16); font-weight: 800; letter-spacing: -0.022em; line-height: 0.86; white-space: nowrap; }
 .word > span { display: inline-block; }
-.tag { display: flex; flex-wrap: wrap; gap: 0.6rem 3rem; align-items: baseline; justify-content: space-between; margin-top: clamp(1.75rem, 3vw, 3.5rem); font-size: clamp(1.5rem, 1rem + 1.9vw, 3rem); font-weight: 750; letter-spacing: -0.02em; line-height: 1.15; }
+.tag { display: flex; flex-wrap: wrap; gap: 0.6rem 3rem; align-items: baseline; justify-content: space-between; margin-top: clamp(1.75rem, 3vw, 3.5rem); font-size: clamp(1.5rem, var(--wide) * 0.033, 3rem); font-weight: 750; letter-spacing: -0.02em; line-height: 1.15; }
 .tag a { font-size: var(--note); font-weight: 600; letter-spacing: 0; min-height: 44px; display: inline-flex; align-items: center; }
 .play3d .end { height: 170vh; margin-top: -8vh; padding-top: 0; pointer-events: none; }
 .play3d .end a { pointer-events: auto; }
@@ -361,45 +362,47 @@ pre { font: 400 max(1.0625rem, var(--note) * 0.9)/1.6 ui-monospace, "SF Mono", M
   .after { grid-template-columns: var(--who) minmax(0, 1fr); }
   .after > * { grid-column: 2; }
   .after > * + * { margin-top: 1.5rem; }
-  .terminal li { grid-template-columns: minmax(0, 1fr); }
   .fan small { display: none !important; }
   .fan button { height: 7.6rem; }
 }
 
 @media (min-width: 900px) and (max-width: 1199px) {
-  .play3d .stage .say { width: calc(var(--who) + var(--gap) + var(--wide) * 0.35); }
-  .play3d .stage .say .says { font-size: calc(var(--wide) * 0.058); }
-  .play3d .space { left: calc(var(--gutter) + var(--wide) * 0.57); width: calc(var(--wide) * 0.64); }
+  .play3d .stage .say .says { font-size: calc(var(--wide) * 0.054); }
+  .play3d .space { left: calc(var(--gutter) + var(--wide) * 0.55); width: calc(var(--wide) * 0.47); }
 }
 @media (max-width: 1199px) { .halo { opacity: 0.78; } }
 @media (max-width: 1099px) and (orientation: portrait) {
-  .tag { font-size: 9.4vw; line-height: 1; font-weight: 800; letter-spacing: -0.026em; }
+  .tag { font-size: calc(var(--wide) * 0.1025); line-height: 1; font-weight: 800; letter-spacing: -0.026em; }
 }
 @media (max-width: 899px) {
-  .pill { font-size: 10.3vw; }
   #light.wide .thread { opacity: 0; }
+  .known { grid-template-columns: var(--who) minmax(0, 1fr); row-gap: 0.5rem; }
+  .known li { grid-column: 2; }
   /* The thread stays in the left margin, wherever the light goes: no letter is crossed. */
-  .thread { left: calc(5px - var(--x, 0px)); }
+  .thread { left: calc(var(--gutter) / 2 - var(--x, 0px)); }
   .play3d .stage { margin-block: -7vh -4vh; }
   .play3d .stage .say { top: 15vh; width: var(--wide); }
+  .play3d .stage .note { max-width: 24em; }
   .play3d .space { width: calc(var(--wide) * 0.98); left: calc(var(--gutter) * 1.2); top: 67%; }
 }
 
 /* === phone: who above, what below ======================================= */
 
 @media (max-width: 699px) {
-  .row, .turns > li, .after, .pair { display: block; }
+  .row, .turns > li, .after { display: block; }
   .row:has(> .you) { display: flex; align-items: baseline; gap: 0.35rem; }
   .you { font-size: 1.1875rem; }
+  .who.you { flex: none; white-space: nowrap; }
   .who { text-align: left; }
   .top nav { margin-left: auto; }
   .top nav li:not(:last-child) { display: none; }
   .scriba > .who { display: block; font-size: 0.62em; margin-bottom: 0.1em; }
+  .says { display: block; }
   .still { left: 5.4rem; top: 7rem; }
   .halo, .still { width: 56rem; height: 56rem; margin: -28rem 0 0 -28rem; }
-  .player { display: flex; gap: 0.9rem; padding: 0.6rem 1rem 0.6rem 0.6rem; margin-inline: -0.6rem; }
+  .player { display: flex; gap: 0.9rem; padding: 0.6rem 1rem 0.6rem 0.6rem; margin-inline: 0; }
   .dock { position: relative; top: 0; }
-  .player.held { position: fixed; z-index: 5; left: 0.65rem; right: 0.65rem; bottom: calc(0.6rem + env(safe-area-inset-bottom)); margin: 0; background: rgba(20, 23, 36, 0.94); }
+  .player.held { position: fixed; z-index: 5; left: var(--gutter); right: var(--gutter); bottom: calc(0.6rem + env(safe-area-inset-bottom)); margin: 0; background: rgba(20, 23, 36, 0.94); }
   .play { width: auto; flex: none; }
   .track { flex: 1; min-width: 0; gap: 0.75rem; }
   .track b, .track .facts, .clock .all { display: none; }
@@ -413,21 +416,19 @@ pre { font: 400 max(1.0625rem, var(--note) * 0.9)/1.6 ui-monospace, "SF Mono", M
   .who input { text-align: left; margin-block: 0.2rem; }
   button.at { text-align: right; }
   .known { grid-template-columns: 1fr; gap: 0.5rem; }
-  .known li:first-child { grid-column: auto; }
-  .pill { font-size: 13.4vw; padding-inline: 0.42em; }
+  .known li, .known li:first-child { grid-column: auto; }
+  .pill { font-size: calc(var(--wide) * 0.149); padding-inline: 0.42em; }
   .turns.bareturns .cell { flex-direction: row; }
   .halo { opacity: 0.66; }
-  .play3d .stage .say { width: calc(100% - 2 * var(--gutter)); top: 12vh; }
-  .play3d .stage .say .says { font-size: 11vw; }
-  .play3d .space { width: calc(100% - 2 * var(--gutter)); left: var(--gutter); top: auto; bottom: 7vh; transform: none; perspective: 1100px; perspective-origin: 50% 40%; }
-  .fan { padding-inline: 0; gap: 0.25rem; margin-bottom: -0.6rem; }
+  .play3d .stage .say { width: var(--wide); top: 8svh; }
+  .play3d .stage .say .says { font-size: var(--answer); }
+  .play3d .space { --w: max(11rem, min(var(--wide), 92svh - 20.9rem)); width: var(--w); left: calc(50% - var(--w) / 2); top: auto; bottom: 5svh; transform: none; perspective: 1100px; perspective-origin: 50% 40%; }
+  .fan { padding-inline: 0.45rem; gap: 0.25rem; margin-bottom: -0.6rem; }
   .fan button { height: 4.6rem; padding-inline: 0; border-radius: 12px; }
   .fan button b { font-size: 1.0625rem; letter-spacing: -0.03em; }
   .file { padding: 1.3rem 1.2rem; height: 24rem; }
-  .pair > * + * { margin-top: 2rem; }
-  .pair .says { font-size: var(--answer); }
-  .poster { margin-inline: -0.75rem; }
-  .terminal { margin-left: 0; padding: 0.4rem 1rem 0.7rem; }
+  .poster, .terminal { margin-left: 0; }
+  .terminal { padding: 0.4rem 1rem 0.7rem; }
   pre { white-space: pre; overflow-x: auto; letter-spacing: -0.035em; }
   .go { width: 100%; justify-content: center; }
   /* The footer follows the signature, and what is left over is shared above and below. */
@@ -435,6 +436,7 @@ pre { font: 400 max(1.0625rem, var(--note) * 0.9)/1.6 ui-monospace, "SF Mono", M
   .bars { width: var(--wide); font-size: 1.0625rem; }
   .bars li { height: min(2.7rem, 5vh); }
 }
+@media (max-width: 389px) { .top .you { font-size: 1.0625rem; } }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-delay: 0s !important; transition: none !important; }
@@ -581,7 +583,7 @@ pre { font: 400 max(1.0625rem, var(--note) * 0.9)/1.6 ui-monospace, "SF Mono", M
     </div>
     <div class="say">
       <div class="row"><p class="who you">You<span class="colon">:</span></p> <p class="you">Who else hears this?</p></div>
-      <h2 class="scriba reply row"><span class="who">scriba<span class="colon">:</span></span> <span class="says">Nobody.<br>It stays on your Mac.</span></h2>
+      <h2 class="scriba reply row"><span class="who">scriba<span class="colon">:</span></span> <span class="says">Nobody. <span class="line">It stays on your Mac.</span></span></h2>
       <div class="row live"><p class="note">The internet is needed the first time, to download the models. The names you typed on this page have not left it either.</p></div>
     </div>
   </div>
@@ -636,13 +638,9 @@ pre { font: 400 max(1.0625rem, var(--note) * 0.9)/1.6 ui-monospace, "SF Mono", M
 
 <!-- the film -->
 <section id="film">
-  <div class="pair">
-    <div>
-      <div class="row"><p class="who you">You<span class="colon">:</span></p> <p class="you">Is there a film?</p></div>
-      <h2 class="scriba reply row" data-speaks><span class="who">scriba<span class="colon">:</span></span> <span class="says">Yes,<br>26 seconds.</span></h2>
-    </div>
-    <div class="poster glass"><video controls playsinline preload="none" width="1920" height="1080" poster="film/poster.jpg" src="film/scriba.mp4" aria-label="The film of scriba, 26 seconds"></video></div>
-  </div>
+  <div class="row"><p class="who you">You<span class="colon">:</span></p> <p class="you">Is there a film?</p></div>
+  <h2 class="scriba reply row" data-speaks><span class="who">scriba<span class="colon">:</span></span> <span class="says">Yes, 26 seconds.</span></h2>
+  <div class="poster glass"><video controls playsinline preload="none" width="1920" height="1080" poster="film/poster.jpg" src="film/scriba.mp4" aria-label="The film of scriba, 26 seconds"></video></div>
 </section>
 
 <!-- installing it -->
