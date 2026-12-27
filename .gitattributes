@@ -1,0 +1,2 @@
+# Their SHA-256 is checked before they are loaded, so no line ending may change.
+scriba/models/community-1/** -text

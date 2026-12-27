@@ -70,8 +70,8 @@ class Silence:
 
     This is the failure that timing comparison misses entirely, because there is
     nothing to compare: the words are not late, they are absent. Measured shape,
-    on a public benchmark clip of 21 seconds and 51 words, whisper large-v3 with
-    this project's settings produced two words and stopped. Not a threshold and
+    on a public benchmark clip of 21 seconds and 51 words, whisper large-v3 asked for
+    the words alone produced two words and stopped. Not a threshold and
     not a gate: float32 on the CPU and float16 on the GPU both produce the same
     two words, and only one particular numeric configuration escapes it. Nothing
     in the transcript says anything is wrong, and 21 seconds of a conversation

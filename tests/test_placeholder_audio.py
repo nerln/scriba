@@ -11,6 +11,7 @@ None of these checks know which application owns the recording.
 from __future__ import annotations
 
 import os
+import random
 
 import pytest
 
@@ -78,7 +79,9 @@ def test_probe_still_reports_ffprobes_reason_for_other_garbage(tmp_path):
     if audio._ffprobe() is None:
         pytest.skip("no ffprobe here")
     f = tmp_path / "talk.m4a"
-    f.write_bytes(os.urandom(300 * 1024))       # big enough not to be a header
+    # Big enough not to be a header, and the same every time: once in a while real chance
+    # makes something ffprobe takes for audio.
+    f.write_bytes(random.Random(7).randbytes(300 * 1024))
     with pytest.raises(RuntimeError) as caught:
         audio.probe(f)
     assert "cannot read talk.m4a as audio" in str(caught.value)

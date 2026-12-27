@@ -51,6 +51,25 @@ struct WordTrackTests {
         #expect(text.string.contains("Voice 2  00:01\nHello Rafiq"))
     }
 
+    @Test("a click on a word plays it, and one on a name or a time plays that speaker")
+    func clicks() {
+        let t = Self.track
+        let (text, ranges) = ReadAlongText.layout(t, names: ["SPEAKER_00": "Ada"])
+        let string = text.string as NSString
+        let c = ReadAlongText.Coordinator()
+        c.ranges = ranges
+        for (i, range) in ranges.enumerated() {
+            #expect(c.word(at: range.location) == i)
+            // The insertion point after its last letter is still that word.
+            #expect(c.word(at: NSMaxRange(range)) == i)
+        }
+        // The first heading, and the one over what Voice 2 says.
+        #expect(c.word(at: 0) == 0)
+        let heading = string.range(of: "Voice 2  00:01")
+        for index in heading.location...NSMaxRange(heading) { #expect(c.word(at: index) == 2) }
+        #expect(c.word(at: string.length) == t.words.count - 1)
+    }
+
     @Test("the clock shows hours only when there are some")
     func clock() {
         #expect(playerClock(65) == "01:05")

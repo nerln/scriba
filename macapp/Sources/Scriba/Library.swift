@@ -1,5 +1,5 @@
+import AppKit
 import Foundation
-import UniformTypeIdentifiers
 
 /// Finding recordings, and tidying the list afterwards.
 ///
@@ -38,30 +38,31 @@ enum Library {
             found.append((url, collection(of: url, under: root)))
         }
 
+        // As the Finder orders them: "Recording 2" before "Recording 10".
         return found
-            .sorted { ($0.1, $0.0.lastPathComponent) < ($1.1, $1.0.lastPathComponent) }
+            .sorted { a, b in
+                let folders = a.1.localizedStandardCompare(b.1)
+                if folders != .orderedSame { return folders == .orderedAscending }
+                return a.0.lastPathComponent
+                    .localizedStandardCompare(b.0.lastPathComponent) == .orderedAscending
+            }
             .map { (url: $0.0, collection: $0.1) }
     }
 
     /// Whether this file is something the engine can read.
     ///
-    /// By declared type rather than by extension: a voice memo exported as
-    /// `.m4a`, a WhatsApp `.opus` and a screen recording `.mov` all pass, and a
-    /// `.wav.txt` does not. Files with no type known to the system fall back to
-    /// the extension list, because a file copied off a Windows machine sometimes
-    /// arrives without one.
+    /// By extension, because that is how the engine decides (audio.py, AUDIO_EXTS).
+    /// This used to ask the system for the type first, which accepts more than the
+    /// engine opens: such a file joined the queue, waited its turn and failed there.
     static func isRecording(_ url: URL) -> Bool {
-        if let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType {
-            if type.conforms(to: .audio) || type.conforms(to: .audiovisualContent) { return true }
-            if type.conforms(to: .data) == false { return false }
-        }
-        return knownExtensions.contains(url.pathExtension.lowercased())
+        knownExtensions.contains(url.pathExtension.lowercased())
     }
 
-    /// The same list the engine keeps, for the files macOS cannot type.
+    /// The same list the engine keeps.
     static let knownExtensions: Set<String> = [
         "m4a", "qta", "mp3", "wav", "aiff", "aif", "aac", "flac", "ogg", "opus", "wma",
         "mp4", "mov", "m4v", "mkv", "avi", "webm",
+        "caf", "amr", "3gp", "3g2", "m4b", "aifc", "mpg", "mpeg",
     ]
 
     /// The folder a recording sat in, relative to the one it was added from.
@@ -75,5 +76,55 @@ enum Library {
         guard parts.count > rootParts.count,
               Array(parts.prefix(rootParts.count)) == rootParts else { return "" }
         return parts.dropFirst(rootParts.count).joined(separator: "/")
+    }
+}
+
+/// The documents the engine writes for a recording (export.py, FILENAMES).
+enum Documents {
+    static let suffix = " (source).md"
+
+    static func main(in outputs: [String]) -> String? {
+        outputs.first { $0.hasSuffix(suffix) }
+    }
+
+    /// Straight from the folder, for a row whose job has not been read.
+    static func main(ofJob jobDir: String) -> String? {
+        let folder = jobDir + "/output"
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
+        return main(in: names.sorted().map { folder + "/" + $0 })
+    }
+
+    /// Opens a document to be read. Returns what to tell the person when it did not.
+    ///
+    /// In TextEdit when nothing on this Mac opens Markdown: the system's own answer to
+    /// that is a dialog about choosing an application.
+    @MainActor
+    static func open(_ path: String) -> String? {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: path) else {
+            return "The document is no longer in its folder. Saving the names writes it again."
+        }
+        let workspace = NSWorkspace.shared
+        if workspace.urlForApplication(toOpen: url) != nil, workspace.open(url) { return nil }
+        guard let editor = workspace.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else {
+            return "No application on this Mac opens this document. Use Show in Finder."
+        }
+        workspace.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+        return nil
+    }
+
+    /// Whether somebody corrected a document after it was written. The engine writes
+    /// all the formats in one go, so one that is newer than the others was changed by
+    /// a person, and writing them again would lose that without a word.
+    static func changedByHand(_ document: String?) -> Bool {
+        guard let document, document.hasSuffix(suffix) else { return false }
+        let stem = String(document.dropLast(suffix.count))
+        let all = [document] + [".md", ".txt", ".srt", ".vtt", ".json"].map { stem + $0 }
+        let dates = all.compactMap { path -> Date? in
+            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+            return attributes?[.modificationDate] as? Date
+        }
+        guard let first = dates.min(), let last = dates.max() else { return false }
+        return last.timeIntervalSince(first) > 5
     }
 }

@@ -42,3 +42,8 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["scriba"]
+
+# The model that separates the voices, with its attribution. Without this an install has
+# the code and not the 33 MB it loads.
+[tool.setuptools.package-data]
+scriba = ["models/community-1/*", "models/community-1/*/*"]

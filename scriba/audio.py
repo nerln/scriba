@@ -23,6 +23,9 @@ SAMPLE_RATE = 16_000
 AUDIO_EXTS = {
     ".wav", ".mp3", ".m4a", ".qta", ".aac", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".aif",
     ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm",
+    # The app queues whatever macOS calls audio or video, and these were queued and then
+    # refused. ffmpeg reads them: phones and dictaphones write the first four.
+    ".caf", ".amr", ".3gp", ".3g2", ".m4b", ".aifc", ".mpg", ".mpeg",
 }
 
 
@@ -200,6 +203,10 @@ def recorded_at(info: AudioInfo) -> tuple[datetime | None, str]:
     Returning the source alongside the date matters: a document that states a date is
     making a claim, and the reader should be able to tell a recorded timestamp from a
     filesystem guess.
+
+    A converter writes `creation_time` too. `afconvert`, and whatever else exports
+    through Apple's frameworks, puts the moment of the conversion there, so a copy made
+    tonight of a conversation from July said tonight, with nothing to doubt it by.
     """
     if info.created:
         try:
@@ -207,7 +214,7 @@ def recorded_at(info: AudioInfo) -> tuple[datetime | None, str]:
             when = datetime.fromisoformat(raw)
             if when.tzinfo is not None:
                 when = when.astimezone().replace(tzinfo=None)
-            return when, "recorded"
+            return when, "file converted" if _stamped_by_a_converter(info, when) else "recorded"
         except ValueError:
             pass
     try:
@@ -218,6 +225,23 @@ def recorded_at(info: AudioInfo) -> tuple[datetime | None, str]:
         return datetime.fromtimestamp(st.st_mtime), "file modified"
     except OSError:
         return None, ""
+
+
+def _stamped_by_a_converter(info: AudioInfo, when: datetime) -> bool:
+    """Whether the file was finished too soon after `when` to have been recorded from then.
+
+    A recording that started at `when` cannot be complete before it has lasted its own
+    length; a conversion takes seconds. Half the length leaves room for clocks. What a
+    recorder signed (the phone's name, the memo's id) is believed as it is: a transfer
+    may set the file's times to anything.
+    """
+    if info.device or info.memo_uuid:
+        return False
+    try:
+        written = datetime.fromtimestamp(info.path.stat().st_mtime)
+    except OSError:
+        return False
+    return 0 <= (written - when).total_seconds() < info.duration / 2
 
 
 def layers(src: Path) -> list[int]:
@@ -313,6 +337,9 @@ def prepare(
             f"ffmpeg could not read {src.name}: "
             f"{detail[-1] if detail else f'exit code {exc.returncode}'}"
         ) from exc
+    except BaseException:       # Ctrl-C: the half conversion is of no use to anybody
+        partial.unlink(missing_ok=True)
+        raise
 
     partial.replace(dest)
     return dest

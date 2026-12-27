@@ -16,16 +16,29 @@ struct ReadAlongView: View {
 
     @StateObject private var player = ReadAlongPlayer()
     @State private var track: WordTrack?
+    /// No words to show, and why.
     @State private var problem: String?
+    /// No sound, and why. Apart from the words: with the words on screen this was
+    /// never drawn, and the controls were grey with nothing to say so.
+    @State private var silence: String?
     @State private var follow = true
     @State private var scrubbing: Double?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(spacing: 0) {
-            controls
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
+            VStack(alignment: .leading, spacing: 8) {
+                controls
+                if let silence {
+                    Label(silence, systemImage: "speaker.slash")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
             Divider()
             if let track {
                 ReadAlongText(track: track, names: names,
@@ -57,14 +70,21 @@ struct ReadAlongView: View {
             .keyboardShortcut(.space, modifiers: [])
             .disabled(!player.isLoaded)
             .help(player.isPlaying ? "Pause (space)" : "Play (space)")
+            .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
 
             Button { player.skip(-10) } label: { Image(systemName: "gobackward.10") }
                 .disabled(!player.isLoaded)
+                .keyboardShortcut(.leftArrow, modifiers: .command)
+                .help("Back 10 seconds (⌘←)")
+                .accessibilityLabel("Back 10 seconds")
             Button { player.skip(10) } label: { Image(systemName: "goforward.10") }
                 .disabled(!player.isLoaded)
+                .keyboardShortcut(.rightArrow, modifiers: .command)
+                .help("Forward 10 seconds (⌘→)")
+                .accessibilityLabel("Forward 10 seconds")
 
             Text(playerClock(scrubbing ?? player.time))
-                .font(.system(.callout, design: .monospaced))
+                .font(.callout.monospacedDigit())
                 .monospacedDigit()
             Slider(value: Binding(get: { scrubbing ?? player.time },
                                   set: { scrubbing = $0 }),
@@ -77,8 +97,10 @@ struct ReadAlongView: View {
                 }
             }
             .disabled(!player.isLoaded)
+            .accessibilityLabel("Position in the recording")
+            .accessibilityValue(playerClock(scrubbing ?? player.time))
             Text(playerClock(player.duration))
-                .font(.system(.callout, design: .monospaced))
+                .font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
 
@@ -93,17 +115,21 @@ struct ReadAlongView: View {
     private func load() async {
         // The audio the engine converted is on the transcript's clock. When it was
         // pruned to save space, the recording itself has the same timeline.
-        let audioURL = FileManager.default.fileExists(atPath: audio)
-            ? URL(fileURLWithPath: audio) : URL(fileURLWithPath: source)
-        player.load(audioURL)
+        let there = [audio, source].filter { FileManager.default.fileExists(atPath: $0) }
+        for path in there where !player.isLoaded {
+            player.load(URL(fileURLWithPath: path))
+        }
         if !player.isLoaded {
-            problem = "Neither the converted audio nor the recording could be opened."
+            silence = there.isEmpty
+                ? "There is no sound: the prepared audio was removed to save space, and the "
+                    + "recording is no longer at \(source). Put it back there to listen."
+                : "There is no sound: the audio of this recording could not be opened."
         }
         guard let url = await WordTrackFile.locate(jobDir: jobDir, source: source),
               let data = try? Data(contentsOf: url),
               let loaded = try? WordTrack(json: data), !loaded.words.isEmpty else {
-            problem = "This recording has no word timings to follow. Run it again with "
-                    + "alignment on, or read it in the document."
+            problem = "This recording has no word times to follow. Do it again to get them, or "
+                    + "read it in the document."
             return
         }
         track = loaded
@@ -119,11 +145,14 @@ enum WordTrackFile {
         if FileManager.default.fileExists(atPath: url.path) { return url }
         let python = Engine.pythonPath
         let root = Engine.enginePath
+        let folder = Engine.workingFolder
+        // By the folder of the job when the recording has moved: the words are in there.
+        let target = FileManager.default.fileExists(atPath: source) ? source : jobDir
         return await Task.detached(priority: .userInitiated) { () -> URL? in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: python)
-            proc.arguments = ["-m", "scriba.cli", "words", source]
-            proc.currentDirectoryURL = URL(fileURLWithPath: root)
+            proc.arguments = ["-m", "scriba.cli", "words", target]
+            proc.currentDirectoryURL = folder
             var env = ProcessInfo.processInfo.environment
             env["PYTHONPATH"] = root
             proc.environment = env
@@ -168,7 +197,11 @@ final class ReadAlongPlayer: ObservableObject {
         // never lags a word behind, and the text is not redrawn more than it needs.
         ticker?.invalidate()
         ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
+            Task { @MainActor in
+                // Paused meanwhile: the clock is where it was left.
+                guard let self, self.isPlaying else { return }
+                self.tick()
+            }
         }
     }
 
@@ -187,7 +220,15 @@ final class ReadAlongPlayer: ObservableObject {
 
     func seek(to seconds: Double, play: Bool) {
         guard let player else { return }
-        player.currentTime = min(max(0, seconds), player.duration)
+        // A player sent to its last instant while it plays starts again from the first. It
+        // stops there instead, and Play begins from the start, as after any ending.
+        guard seconds < player.duration else {
+            pause()
+            player.currentTime = 0
+            time = player.duration
+            return
+        }
+        player.currentTime = max(0, seconds)
         time = player.currentTime
         if play, !player.isPlaying { self.play() }
     }
@@ -275,7 +316,8 @@ struct ReadAlongText: NSViewRepresentable {
         var ranges: [NSRange] = []
         var lit: Int?
 
-        /// The word whose characters contain `index`, or the nearest one before it.
+        /// The word whose characters contain `index`, or the nearest one before it. On
+        /// a speaker's name or time, the first word that speaker says there.
         func word(at index: Int) -> Int? {
             guard !ranges.isEmpty else { return nil }
             var lo = 0, hi = ranges.count - 1
@@ -283,6 +325,10 @@ struct ReadAlongText: NSViewRepresentable {
                 let mid = (lo + hi + 1) / 2
                 if ranges[mid].location <= index { lo = mid } else { hi = mid - 1 }
             }
+            // Words of one paragraph are a single space apart. Further than that from
+            // the end of a word is the heading of the next paragraph, and it used to
+            // play the last word of whoever spoke before.
+            if index > NSMaxRange(ranges[lo]), lo + 1 < ranges.count { return lo + 1 }
             return lo
         }
     }

@@ -40,8 +40,18 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 # hash, so every rebuild is a different application as far as the privacy database
 # is concerned and macOS asks for the microphone again. That is the price of not
 # having a Developer ID, not a fault in the build.
-codesign --force --deep --sign - --entitlements Resources/Scriba.entitlements "$APP" 2>/dev/null || \
-    echo "   (signing failed: the app still starts if you right-click > Open the first time)"
+#
+# Signing with a Developer ID, notarizing and stapling is a separate step and does
+# not belong in this everyday path: see release/notarizza.sh --help.
+#
+# A signature that fails stops here. The error used to be thrown away and the
+# script said "done" over an app that records silence.
+codesign --force --deep --sign - --entitlements Resources/Scriba.entitlements "$APP"
+signed="$(codesign -d --entitlements - "$APP" 2>/dev/null || true)"
+[[ "$signed" == *audio-input* ]] || {
+    echo "signed, but without the microphone entitlement: the app would record silence"
+    exit 1
+}
 
 echo "==> done: $(pwd)/$APP"
 echo "    open it with:  open $APP"

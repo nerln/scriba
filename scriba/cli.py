@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import sys
 from dataclasses import asdict
 from enum import Enum
@@ -96,19 +98,29 @@ def run(
     layer_mix: float = typer.Option(None, "--layer-mix",
                                     help="A layered Voice Memos recording: 0 the first "
                                          "layer, 1 the second, 0.5 both"),
+    as_given: bool = typer.Option(False, "--as-given",
+                                  help="These options are the whole choice: 'auto' and no "
+                                       "speaker count replace what an earlier run of the "
+                                       "recording was told by hand"),
 ):
     """Transcribe and diarize one or more files."""
+    if os.environ.get("SCRIBA_LIFELINE"):
+        # Its own variable and not SCRIBA_MARKERS: an app from before this sets that one
+        # and gives the engine a standard input that is already at its end.
+        from .stage import stop_when_closed
+        stop_when_closed(sys.stdin.fileno())
     try:
         s = _settings(language, model, min_speakers, max_speakers, no_diarize,
                       audio_mix, mix_intensity, layer_mix)
     except ValueError as e:
-        console.print(f"[red]{e}[/red]")
+        console.print(str(e), style="red", markup=False, highlight=False)
+        _mark_error(e)
         raise typer.Exit(2)
     failures: list[tuple[Path, str]] = []
     for f in files:
         console.rule(f"[bold]{f.name}")
         try:
-            _run_one(f, s, force, collection)
+            _run_one(f, s, force, collection, as_given=as_given)
         except (FileNotFoundError, ValueError, RuntimeError, json.JSONDecodeError) as e:
             # One bad file used to take the rest of the batch with it. Queue ten
             # memos overnight, hit an iCloud placeholder at position two, and the
@@ -129,15 +141,17 @@ def run(
         raise typer.Exit(1)
 
 
-def _run_one(f: Path, s, force, collection: str | None = None) -> None:
+def _run_one(f: Path, s, force, collection: str | None = None, *,
+             as_given: bool = False) -> None:
     """One file, start to finish. Separate so a failure stays local to it."""
     from .pipeline import Job
     # markup=False: the engine writes notes like "[bilingual, check by hand]" and
     # Rich reads square brackets as a style tag, so the note vanished and left
     # a bare warning symbol. The language warning is the project's main safety
     # net, and it was the one line that never reached the screen.
-    job = Job(f, s, report=lambda m: console.print(f"  {m}", style="dim",
-                                                  markup=False, highlight=False))
+    job = Job(f, s, as_given=as_given,
+              report=lambda m: console.print(f"  {m}", style="dim",
+                                             markup=False, highlight=False))
     if collection:
         # Written before the run rather than after, so a job that fails halfway
         # is still filed under the folder it came from.
@@ -151,9 +165,8 @@ def _run_one(f: Path, s, force, collection: str | None = None) -> None:
     table.add_column("source")
     for label in res.speakers:
         name = res.names.get(label)
-        match = job.state.get("matches", {}).get(label, {})
-        origin = ("voice registry" if match.get("name") == name and name
-                  else "set manually" if name else "-")
+        origin = ("set manually" if label in job.state.get("typed", {})
+                  else "voice registry" if name else "-")
         table.add_row(label, name or "[yellow]unassigned[/yellow]", origin)
     console.print(table)
 
@@ -169,20 +182,41 @@ def _run_one(f: Path, s, force, collection: str | None = None) -> None:
         console.print(f"\n  Unidentified voices. Read the briefing:\n"
                       f"  [cyan]{res.dossier_path}[/cyan]\n"
                       f"  then: [bold]scriba name \"{f.name}\" {example}[/bold]\n")
+    for was in job.state.get("names_unplaced") or []:
+        # Said again at the end: the line in the log is far up by now.
+        where = " or ".join(was["maybe"])
+        console.print(f"  {was['name']}: named before the voices were separated again, and "
+                      "not clearly any of these" + (f". Maybe {where}" if where else ""),
+                      style="yellow", markup=False, highlight=False)
+    if missing := job.state.get("voices_missing"):
+        # Here as well as in the document: the line at the start of the run is an hour
+        # of progress further up by now.
+        from .diarize import DIARIZATION_MODEL
+        from .export import TOKEN_REFUSED
+        why = ("Hugging Face refused the token" if missing == TOKEN_REFUSED
+               else "there is no Hugging Face token")
+        console.print(f"\n  The voices were not separated: {why} for {DIARIZATION_MODEL}.\n"
+                      "  Add one with `scriba token hf_xxxxxxxx`, accept the terms on its "
+                      "page, and run this again.\n  Or unset SCRIBA_DIARIZATION_MODEL: the "
+                      "model scriba comes with needs no token.\n"
+                      "  The words are not transcribed a second time.\n",
+                      markup=False, highlight=False)
     for o in res.outputs:
         console.print(f"  → {o}")
 
 
 @app.command()
 def name(
-    file: Path = typer.Argument(..., help="The same audio file already processed"),
+    file: Path = typer.Argument(..., help="The same audio file already processed, or its "
+                                          "job folder"),
     assignments: list[str] = typer.Argument(..., help="SPEAKER_00=Marco SPEAKER_01=Anna"),
     no_enroll: bool = typer.Option(False, "--no-enroll",
                                    help="Do not save the voice print in the voice registry"),
 ):
     """Assign names to the voices and learn them for the next recordings."""
     try:
-        _name(file, assignments, no_enroll)
+        with _not_stopped_halfway():
+            _name(file, assignments, no_enroll)
     except typer.Exit:
         raise  # said already, by _refuse. It is a RuntimeError, so it is named here.
     except (FileNotFoundError, ValueError, RuntimeError, json.JSONDecodeError) as e:
@@ -206,8 +240,32 @@ def _refuse(*lines: str) -> typer.Exit:
     return typer.Exit(1)
 
 
+def _open_job(target: Path, **kw):
+    """The job of a recording: given the recording, where it used to be, or the job folder.
+
+    Saving a name needs nothing but the cache, and it was refused, after the names had
+    been typed, for every recording moved off the Desktop since.
+    """
+    from .config import JOBS_DIR
+    from .pipeline import Job, job_slug
+
+    target = Path(target).expanduser()
+    if target.is_file():
+        return Job(target, **kw)
+    folder = target if target.is_dir() else JOBS_DIR / job_slug(target.resolve())
+    try:
+        source = json.loads((folder / "state.json").read_text()).get("source")
+    except OSError:
+        source = None
+    except (ValueError, AttributeError):
+        source = target  # a job whose state is damaged: opening it names the file
+    if not source:
+        return Job(target, **kw)  # not a job, and it says so in words
+    # Still where it was: opened like any other, so that a changed file is noticed.
+    return Job(Path(source), folder=folder.resolve(), **kw)
+
+
 def _name(file: Path, assignments: list[str], no_enroll: bool) -> None:
-    from .pipeline import Job
     mapping: dict[str, str] = {}
     for a in assignments:
         if "=" not in a:
@@ -215,8 +273,7 @@ def _name(file: Path, assignments: list[str], no_enroll: bool) -> None:
         k, v = a.split("=", 1)
         mapping[k.strip()] = v.strip()
 
-    job = Job(file, report=lambda m: console.print(f"  {m}", style="dim",
-                                                  markup=False, highlight=False))
+    job = _open_job(file, report=_say)
 
     # Check the labels against the ones this job actually has. Getting a label wrong
     # used to write the pair into the job state, report "0 voice prints enrolled. On
@@ -232,7 +289,39 @@ def _name(file: Path, assignments: list[str], no_enroll: bool) -> None:
         raise _refuse("This file has not been diarized yet. Run `scriba run` first.")
 
     res = job.set_names(mapping, enroll=not no_enroll)
-    console.print(f"\n[green]Done.[/green] {res.job_dir / 'output'}")
+    _say(f"\nDone. {res.job_dir / 'output'}", style="green")
+
+
+@contextlib.contextmanager
+def _not_stopped_halfway():
+    """Finish a save that has begun, whoever asks the process to stop meanwhile.
+
+    Half of one leaves the names in the job and the old ones in the documents. It takes
+    a second or two, and an app that quits during it can wait that long.
+    """
+    try:
+        previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    except ValueError:
+        yield       # not the main thread, where signals cannot be set
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
+
+
+def _say(message: str, style: str = "dim") -> None:
+    """Print a line of a save, and carry on when nobody is there to read it.
+
+    The app may be gone by now (a force quit), and its end of the pipe with it. rich
+    answers a closed pipe by ending the process, which here would be between the names
+    being stored and the documents being written with them.
+    """
+    try:
+        console.print(f"  {message}" if style == "dim" else message, style=style,
+                      markup=False, highlight=False)
+    except (OSError, SystemExit):
+        console.quiet = True
 
 
 @app.command()
@@ -312,12 +401,19 @@ def _run_folder_once(folder: Path, s) -> None:
     that already has a year of recordings in it.
     """
     from .audio import is_audio
-    from .watch import ledger_for
+    from .watch import already_done, ledger_for
 
     done_dir = ledger_for(folder)
     already = {p.name for p in done_dir.glob("*")}
     waiting = [p for p in sorted(folder.iterdir())
                if p.is_file() and is_audio(p) and p.name not in already]
+    elsewhere = [p for p in waiting if already_done(p)]
+    if elsewhere:
+        for path in elsewhere:
+            (done_dir / path.name).touch()
+        waiting = [p for p in waiting if p not in elsewhere]
+        console.print(f"{len(elsewhere)} already transcribed by the app or by `scriba run`: "
+                      "added to the list of what is done.", markup=False, highlight=False)
     if not waiting:
         console.print("Nothing new in the library.", markup=False, highlight=False)
         return
@@ -418,13 +514,15 @@ def whoami(
         return
 
     from .voices import VoiceRegistry
+    kept, left_out = recurring.to_enroll(top, name, min_speech=s.voice_min_speech_sec)
+    for sample, why in left_out:
+        console.print(f"  not filed: {sample.file.name}  {sample.label}: {why}",
+                      style="yellow", markup=False, highlight=False)
     reg = VoiceRegistry()
-    added = 0
-    for sample in top.samples:
-        reg.enroll(name, sample.embedding, source=sample.file.name)
-        added += 1
+    for sample in kept:
+        reg.enroll(name, sample.embedding, source=sample.file.name, origin=sample.origin)
     reg.save()
-    console.print(f"\n[green]Enrolled {name}[/green] from {added} recordings. "
+    console.print(f"\n[green]Enrolled {name}[/green] from {len(kept)} recordings. "
                   "Prints from different days and rooms are what make the matching hold up.")
 
 
@@ -435,9 +533,7 @@ def info(file: Path):
     Hidden: it is a wire format, and a list of things a person can do should not
     have a wire format in it.
     """
-    from .pipeline import Job
-
-    job = Job(file)
+    job = _open_job(file)
     turns_path = job.dir / "turns.json"
     payload = {
         "job_dir": str(job.dir),
@@ -461,13 +557,26 @@ def export(
     document changes. `run` would do it too, and would re-transcribe the audio
     whenever a setting the cache keys on has moved since.
     """
-    from .pipeline import Job
-
+    refused = False
     for f in files:
-        job = Job(f, report=lambda m: console.print(f"  {m}", style="dim",
-                                                    markup=False, highlight=False))
-        res = job.rewrite()
+        try:
+            job = _open_job(f, report=lambda m: console.print(f"  {m}", style="dim",
+                                                              markup=False, highlight=False))
+            # A run sets the typed names aside while it separates the voices, and documents
+            # written in that moment took the state without them for the last word.
+            job._refuse_if_running()
+            res = job.rewrite()
+        except (OSError, RuntimeError, ValueError) as exc:
+            if len(files) == 1:
+                raise
+            # One that cannot be written now says nothing about the ones after it.
+            refused = True
+            console.print(f"{f.name}: not written. {exc}", style="red",
+                          markup=False, highlight=False)
+            continue
         console.print(f"{f.name}: {len(res.outputs)} files", markup=False, highlight=False)
+    if refused:
+        raise typer.Exit(1)
 
 
 @app.command(hidden=True)
@@ -480,9 +589,8 @@ def words(file: Path):
     """
     from . import diarize
     from .config import write_atomic
-    from .pipeline import Job
 
-    job = Job(file, report=lambda m: None)
+    job = _open_job(file, report=lambda m: None)
     out = job.dir / "words.json"
     if not out.exists():
         transcript, dia_path = job.dir / "transcript.json", job.dir / "diarization.json"
@@ -495,7 +603,8 @@ def words(file: Path):
             dia = diarize.Diarization(turns=[
                 diarize.SpeakerTurn(start=t["start"], end=t["end"], speaker=t["speaker"])
                 for t in json.loads(dia_path.read_text())])
-            segments = diarize.assign(segments, dia, word_level=data.get("word_level", False))
+            segments = diarize.attribute(segments, dia,
+                                         word_level=data.get("word_level", False))
         write_atomic(out, json.dumps(diarize.word_track(segments), ensure_ascii=False))
     print(out)
 
@@ -556,8 +665,7 @@ def show(
     """
     import subprocess
 
-    from .pipeline import Job
-    job = Job(file)
+    job = _open_job(file)
     outdir = job.dir / "output"
     written = sorted(outdir.glob("*")) if outdir.exists() else []
     if not written:
@@ -578,9 +686,7 @@ def show(
 @app.command()
 def dossier(file: Path):
     """Print the "who is who" briefing for a recording that has already been processed."""
-    from .pipeline import Job
-
-    job = Job(file)
+    job = _open_job(file)
     path = job.dir / "who-is-who.md"
     if not path.exists():
         console.print("[red]No briefing yet: run `scriba run` first.[/red]")
@@ -597,7 +703,7 @@ def _job_dir(target: Path) -> Path:
     unreachable, with a "file not found" naming a file nobody was asking about.
     """
     from .config import JOBS_DIR
-    from .pipeline import job_slug
+    from .pipeline import as_on_disk, job_slug
 
     target = Path(target).expanduser()
     # A job folder is one by where it is, not by how far it got. Requiring a
@@ -609,7 +715,7 @@ def _job_dir(target: Path) -> Path:
             or target.resolve().parent == JOBS_DIR.resolve()):
         return target
     if target.exists():
-        return JOBS_DIR / job_slug(target.resolve())
+        return JOBS_DIR / job_slug(as_on_disk(target.resolve()))
     for candidate in (JOBS_DIR / target.name, *sorted(JOBS_DIR.glob(f"{target.name}-*"))):
         if candidate.is_dir():
             return candidate
@@ -750,6 +856,7 @@ def jobs_list(
             "source": r.source_name,
             "source_path": r.source_path,
             "recorded": r.recorded,
+            "recorded_source": r.recorded_source,
             "duration": r.duration,
             "state": r.state,
             "names": r.names,
@@ -759,6 +866,10 @@ def jobs_list(
             "archived": r.archived,
             "collection": r.collection,
             "failed": r.failed,
+            "voices_missing": r.voices_missing,
+            "running": r.running,
+            "chosen_language": r.chosen_language,
+            "chosen_speakers": r.chosen_speakers,
         } for r in rows], ensure_ascii=False))
         return
     if not rows:
@@ -825,6 +936,17 @@ def jobs_forget(
     from . import jobs as _jobs
 
     targets = [_job_dir(Path(n)) for n in names]
+    # Before the question, so that nobody confirms a deletion that then stops halfway.
+    busy = [t for t in targets if _jobs.running_pid(t)]
+    targets = [t for t in targets if t not in busy]
+    if busy:
+        refused = RuntimeError(
+            f"Not deleted, because it is being transcribed right now: "
+            f"{', '.join(t.name for t in busy)}. Stop it first, or wait until it ends.")
+        console.print(str(refused), style="red", markup=False, highlight=False)
+        _mark_error(refused)
+        if not targets:
+            raise typer.Exit(1)
     if not yes:
         what = "and the recordings they came from" if with_source else "keeping the recordings"
         console.print(f"About to delete {len(targets)} job folder(s), {what}:",
@@ -837,26 +959,40 @@ def jobs_forget(
     freed = sum(_jobs.forget(t, with_source=with_source) for t in targets)
     console.print(f"Deleted {len(targets)}, {freed:.0f} MB freed.",
                   markup=False, highlight=False)
+    if busy:
+        raise typer.Exit(1)
 
 
 @jobs_app.command("prune")
 def jobs_prune(
     audio: bool = typer.Option(False, "--audio", help="Delete the prepared 16 kHz audio"),
     empty: bool = typer.Option(False, "--empty", help="Delete jobs that produced nothing"),
+    earlier: bool = typer.Option(False, "--earlier",
+                                 help="Delete the transcripts and documents kept from "
+                                      "before a recording was transcribed again"),
     yes: bool = typer.Option(False, "--yes", help="Do it without asking"),
 ):
-    """Reclaim space. Nothing that took CPU to produce is ever deleted here.
+    """Reclaim space. Nothing that took CPU to produce goes unless you name it.
 
     `--audio` drops the prepared WAV, which is the bulk of it and is rebuilt from the
     source in seconds. Transcripts, diarization and voice prints stay.
 
     `--empty` drops jobs that never produced an output, which is what a failed or
     interrupted run leaves behind.
+
+    `--earlier` drops the copies kept when a recording was transcribed a second time.
+    Nothing can make those again, so they go only when asked for.
     """
     from .jobs import inventory, prune
 
     rows = inventory()
-    targets = prune(rows, audio=audio, empty=empty, dry_run=True)
+    holding = [r for r in rows if r.earlier_mb]
+    if holding and not earlier:
+        console.print("Kept from before a recording was transcribed again: "
+                      f"{sum(r.earlier_mb for r in holding):.1f} MB in {len(holding)} "
+                      "job(s). `scriba jobs prune --earlier` removes it.",
+                      style="dim", markup=False, highlight=False)
+    targets = prune(rows, audio=audio, empty=empty, kept=earlier, dry_run=True)
     if not targets:
         console.print("Nothing to remove.")
         return
@@ -868,8 +1004,8 @@ def jobs_prune(
     # and told you nothing about what you were about to delete.
     by_dir = {r.path: r.source_name for r in rows}
     for path, mb in targets[:12]:
-        owner = by_dir.get(path if path.is_dir() else path.parent, path.name)
-        what = "the whole job" if path.is_dir() else path.name
+        owner = by_dir.get(path) or by_dir.get(path.parent, path.name)
+        what = "the whole job" if path in by_dir else path.name
         console.print(f"  {owner}  ({what})  {mb:.0f} MB", style="dim",
                       markup=False, highlight=False)
     if len(targets) > 12:
@@ -878,20 +1014,29 @@ def jobs_prune(
     if not yes and not typer.confirm("Go ahead?"):
         console.print("Left alone.")
         return
-    prune(rows, audio=audio, empty=empty, dry_run=False)
+    prune(rows, audio=audio, empty=empty, kept=earlier, dry_run=False)
     console.print(f"[green]Freed {freed:.0f} MB.[/green]")
 
 
 @app.command()
 def token(value: str = typer.Argument(None, help="Hugging Face token (hf_...)")):
-    """Save the pyannote token in the Keychain (never in plain text in a file)."""
+    """Save a Hugging Face token in the Keychain, for a model of your own choice.
+
+    scriba separates the voices without one. A token serves only when
+    SCRIBA_DIARIZATION_MODEL names a model on Hugging Face that asks for it.
+    """
     if value is None:
         current = hf_token()
         console.print("Token present." if current else "No token configured.")
+        console.print("scriba needs none, unless SCRIBA_DIARIZATION_MODEL names another model.")
         console.print("Usage: [bold]scriba token hf_xxxxxxxx[/bold]")
         return
     keychain_set(value.strip())
     console.print("[green]Saved in the Keychain.[/green]")
+
+
+_YES = {"1", "true", "yes", "on", "si", "sì"}
+_NO = {"0", "false", "no", "off"}
 
 
 @app.command()
@@ -925,7 +1070,14 @@ def settings(
             elif "float" in declared:
                 cur = 0.0
         if isinstance(cur, bool):
-            v2: object = v.lower() in {"1", "true", "si", "sì", "yes"}
+            # A word that is neither used to be stored as false: `=on` turned a
+            # setting off and said nothing.
+            word = v.strip().lower()
+            if word not in _YES | _NO:
+                console.print(f"{k} takes true or false, not {v!r}", style="red",
+                              markup=False)
+                raise typer.Exit(1)
+            v2: object = word in _YES
         elif isinstance(cur, int) and not isinstance(cur, bool):
             v2 = int(v)
         elif isinstance(cur, float):

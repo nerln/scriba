@@ -59,6 +59,43 @@ NEIGHBOURS: list[set[str]] = [
 NEIGHBOUR_DOUBT = 0.85
 
 
+# Below this confidence a language is a guess, and the document says so beside it. Lower
+# than what `reliable` asks for, on purpose: that one writes a line in a log and errs
+# towards writing it (Spanish at 79% in every window is held back), this one sits at the
+# top of a page somebody keeps. The app draws its orange note at the same figure.
+PAGE_DOUBT = 0.6
+
+# What the job state keeps as the note when a person chose the language.
+BY_HAND = "set by hand"
+
+
+def second_thoughts(state: dict) -> list[str] | None:
+    """The other languages the windows heard, or None when the language is not in doubt.
+
+    Read from what `Job.detect_language` left in the state. An empty list is a doubt
+    with nobody else to name: every window said the same and none of them was sure.
+    """
+    if state.get("language_note") == BY_HAND or state.get("language_confidence") is None:
+        return None
+    winner = state.get("language")
+    heard = [(lang, float(prob)) for _, lang, prob in state.get("language_samples") or []]
+    confidence = float(state["language_confidence"])
+    if "language_strength" not in state and heard:
+        # A job from before the two halves were kept stored the agreement alone, so
+        # five windows guessing alike read as certain.
+        confidence *= mean([p for lang, p in heard if lang == winner] or [0.0])
+    if confidence >= PAGE_DOUBT:
+        return None
+    # Counted the way `detect` votes, and without the stragglers: one window of noise
+    # taken for Norwegian is not a language to try.
+    others: dict[str, float] = defaultdict(float)
+    for lang, prob in heard:
+        if lang != winner:
+            others[lang] += prob if prob >= 0.5 else prob * 0.25
+    most = max(others.values(), default=0.0)
+    return sorted((o for o in others if others[o] >= most / 2), key=others.get, reverse=True)
+
+
 def neighbours_of(language: str) -> list[str]:
     """The languages this one gets confused with, without itself."""
     found: set[str] = set()

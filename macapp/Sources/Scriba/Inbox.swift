@@ -1,5 +1,14 @@
 import Foundation
 
+/// Where scriba keeps everything, the same folder the engine uses: `SCRIBA_HOME`
+/// if it is set (config.py), and `~/.scriba` otherwise.
+enum ScribaHome {
+    static var folder: URL {
+        ProcessInfo.processInfo.environment["SCRIBA_HOME"].map { URL(fileURLWithPath: $0) }
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".scriba")
+    }
+}
+
 /// The folder other tools drop recordings into, and what is new in it.
 ///
 /// `scriba memos` and the paranco mirror both put files in `~/.scriba/inbox`
@@ -13,15 +22,9 @@ enum Inbox {
     /// arrived this way stays recognisable after it has been transcribed.
     static let collection = "Inbox"
 
-    /// The same folder the engine uses, honouring SCRIBA_HOME the same way.
-    static var folder: URL {
-        let env = ProcessInfo.processInfo.environment
-        let home = env["SCRIBA_HOME"].map { URL(fileURLWithPath: $0) }
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".scriba")
-        return home.appendingPathComponent("inbox")
-    }
+    static var folder: URL { ScribaHome.folder.appendingPathComponent("inbox") }
 
-    /// Whether a recording sits in the inbox, however either path is spelled.
+    /// Whether a recording sits in the inbox, whichever way either path is spelled.
     /// The job list says where a recording came from; whether that was here is
     /// not written down anywhere else.
     static func holds(_ path: String, in folder: URL = folder) -> Bool {
@@ -36,6 +39,16 @@ enum Inbox {
               isDir.boolValue else { return [] }
         return Library.recordings(under: folder)
             .map { (url: $0.url, collection: collection) }
+    }
+
+    /// Whether a file is still being copied in. Transcribed now it would be half
+    /// the conversation, and for good: once there is a job for it, the whole file
+    /// is never offered. `scriba memos` waits for the size to settle (watch.py);
+    /// here one that changed in the last seconds is left for the next look.
+    static func isStillArriving(_ url: URL, now: Date = Date()) -> Bool {
+        guard let changed = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate else { return false }
+        return abs(now.timeIntervalSince(changed)) < 10
     }
 
     /// The recordings nobody has dealt with: no job on disk for them, and not
@@ -77,6 +90,10 @@ enum Dismissed {
         var all = load(from: defaults)
         all.insert(canonicalPath(path))
         defaults.set(Array(all).sorted(), forKey: key)
+    }
+
+    static func remove(_ path: String, from defaults: UserDefaults = .standard) {
+        defaults.set(load(from: defaults).subtracting([canonicalPath(path)]).sorted(), forKey: key)
     }
 
     /// A file that is gone from the inbox has nothing left to be dismissed

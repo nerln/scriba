@@ -171,13 +171,12 @@ def test_slug_keeps_the_name_readable_and_adds_a_short_digest(tmp_path):
     assert len(digest) == 6 and all(c in "0123456789abcdef" for c in digest)
 
 
-def test_the_digest_comes_from_the_folder_not_the_file(tmp_path):
-    """Two different names in one folder share the suffix, nothing more."""
+def test_the_digest_comes_from_the_whole_path(tmp_path):
+    """It was the folder's alone, and what slugify drops was then in no part of the name."""
     folder = tmp_path / "memos"
     one = pipeline.job_slug(audio_file(folder, "alfa.m4a"))
     two = pipeline.job_slug(audio_file(folder, "beta.m4a"))
-    assert one.rpartition("-")[2] == two.rpartition("-")[2]
-    assert one != two
+    assert one.rpartition("-")[2] != two.rpartition("-")[2]
 
 
 def test_moving_the_file_changes_the_slug(tmp_path):
@@ -200,19 +199,102 @@ def test_accents_survive_as_plain_letters(tmp_path):
     assert pipeline.job_slug(src).startswith("perche-pero-")
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "KNOWN, not fixed. slugify collapses spaces, low lines and hyphens to one "
-    "character, so 'verbale 1.m4a' and 'verbale_1.m4a' in the same folder share a "
-    "job directory and overwrite each other's output/. The source fingerprint "
-    "keeps the transcript from being wrong, at the cost of a full re-transcription "
-    "on every alternation. Fixing it means putting the file name into the digest, "
-    "which re-keys every job folder already on disk and re-transcribes all of them, "
-    "so it waits for a moment when that is acceptable."))
-def test_space_and_underscore_variants_do_not_collide(tmp_path):
+# Pairs that slugify makes equal, in one folder. The first used to be a strict xfail,
+# left for a moment when every job could be transcribed again. None has to be: a folder
+# with the old name is still found, by the recording that is written in it.
+LOOK_ALIKES = [("verbale 1.m4a", "verbale_1.m4a"), ("Memo 1.m4a", "Memo (1).m4a"),
+               ("Nota 2.5.m4a", "Nota 25.m4a"), ("lezione.m4a", "lezione.mov")]
+
+
+@pytest.mark.parametrize("one,two", LOOK_ALIKES)
+def test_two_recordings_never_share_a_job(tmp_path, one, two):
     folder = tmp_path / "memos"
-    spaced = audio_file(folder, "verbale 1.m4a", b"AAAA")
-    scored = audio_file(folder, "verbale_1.m4a", b"BBBBBB")
-    assert pipeline.job_slug(spaced) != pipeline.job_slug(scored)
+    a, b = audio_file(folder, one, b"AAAA"), audio_file(folder, two, b"BBBBBB")
+    assert pipeline.job_slug(a) != pipeline.job_slug(b)
+    assert make_job(a).dir != make_job(b).dir
+
+
+def old_job(source: Path, made_from: Path | None = None) -> Path:
+    """A folder with the name it had before the file was in the digest."""
+    folder = pipeline.JOBS_DIR / pipeline._folder_slug(source)
+    folder.mkdir()
+    st = (made_from or source).stat()
+    (folder / "state.json").write_text(json.dumps({
+        "source": str(source), "source_fingerprint": f"{st.st_size}:{st.st_mtime_ns}"}))
+    return folder
+
+
+@pytest.mark.parametrize("one,two", LOOK_ALIKES)
+def test_a_job_with_the_old_name_is_found_by_its_recording_only(tmp_path, one, two):
+    folder = tmp_path / "memos"
+    a, b = audio_file(folder, one, b"AAAA"), audio_file(folder, two, b"BBBBBB")
+    was = old_job(a)
+    assert make_job(a).dir == was
+    assert make_job(b).dir != was
+
+
+def test_a_shared_folder_goes_to_the_recording_it_was_made_from(tmp_path):
+    """Any command wrote its own file down as the source, run or not."""
+    folder = tmp_path / "memos"
+    a, b = audio_file(folder, "Memo 1.m4a", b"AAAA"), audio_file(folder, "Memo (1).m4a", b"BBBBBB")
+    was = old_job(a, made_from=b)
+    assert pipeline.job_slug(b) == was.name
+
+
+def test_naming_is_refused_when_the_folder_holds_another_recording(tmp_path):
+    folder = tmp_path / "memos"
+    a, b = audio_file(folder, "Memo 1.m4a", b"AAAA"), audio_file(folder, "Memo (1).m4a", b"BBBBBB")
+    old_job(a, made_from=b)
+    job = make_job(a)
+    with pytest.raises(ValueError, match="not made from Memo 1.m4a"):
+        job.set_names({"SPEAKER_00": "Ada"})
+    with pytest.raises(ValueError, match="not made from Memo 1.m4a"):
+        job.rewrite()
+
+
+def test_a_file_renamed_to_a_name_with_the_same_slug_keeps_its_old_job(tmp_path):
+    a = audio_file(tmp_path / "memos", "Memo 1.m4a", b"AAAA")
+    was = old_job(a)
+    renamed = a.with_name("Memo (1).m4a")
+    a.rename(renamed)
+    assert pipeline.job_slug(renamed) == was.name
+
+
+def test_the_spelling_of_the_path_does_not_make_another_job(tmp_path):
+    """The two Unicode spellings of an accent are one file on a Mac."""
+    folder = tmp_path / "memos"
+    a = audio_file(folder, "Perch\u00e9.m4a", b"AAAA")
+    b = a.with_name("Perche\u0301.m4a")
+    if not b.exists():                          # pragma: no cover
+        pytest.skip("this disk tells the two spellings apart")
+    assert make_job(a).dir == make_job(b).dir
+
+
+# --------------------------------------------------------------------------- #
+# a recording that is not where it was
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("by_folder", [True, False])
+def test_a_moved_recording_can_still_be_opened_for_what_needs_no_audio(tmp_path, by_folder):
+    from scriba import cli
+
+    source = audio_file(tmp_path / "Desktop", "Memo 1.m4a", b"AAAA")
+    job = make_job(source)
+    job.state["source_fingerprint"] = job._source_fingerprint()
+    job._save_state()
+    source.unlink()
+
+    again = cli._open_job(job.dir if by_folder else source)
+
+    assert again.dir == job.dir and again.source == source
+    again._refuse_other_audio()
+
+
+def test_a_place_with_neither_recording_nor_job_is_refused_in_words(tmp_path):
+    from scriba import cli
+
+    with pytest.raises(FileNotFoundError, match="no longer"):
+        cli._open_job(tmp_path / "mai-stato.m4a")
 
 
 # --------------------------------------------------------------------------- #
@@ -286,6 +368,7 @@ ASR_MATTERS = [
     ("temperature_fallback", False),
     ("condition_on_previous_text", True),
     ("language", "es"),
+    ("asr_timestamps", False),
 ]
 
 ASR_DOES_NOT_MATTER = [
@@ -326,6 +409,23 @@ def test_asr_fingerprint_ignores_settings_the_transcript_does_not_depend_on(
     base = Settings()
     assert (make_job(src, tweak(base, **{field: value}))._asr_fingerprint()
             == make_job(src, base)._asr_fingerprint())
+
+
+def test_the_old_way_finds_the_old_transcripts_again(tmp_path):
+    """Off is what scriba did before the setting existed, so it leaves no trace of its own."""
+    import types
+    from dataclasses import asdict
+
+    src = audio_file(tmp_path / "memos")
+    before = {k: v for k, v in asdict(Settings()).items() if k != "asr_timestamps"}
+    off = make_job(src, tweak(Settings(), asr_timestamps=False))
+    then = off._asr_fingerprint()
+    off.s = types.SimpleNamespace(**before, asr_timestamps=False)
+    assert off._asr_fingerprint() == then
+    # Apple's engine never sees the setting, so it does not redo Apple's transcripts.
+    apple = tweak(Settings(), backend="apple")
+    assert (make_job(src, apple)._asr_fingerprint()
+            == make_job(src, tweak(apple, asr_timestamps=False))._asr_fingerprint())
 
 
 def test_asr_fingerprint_follows_the_language_recorded_in_the_state(tmp_path):
@@ -684,6 +784,7 @@ def test_a_matching_diar_fingerprint_reuses_the_turns_and_the_voice_prints(tmp_p
     assert any("reusing the cache" in m for m in log)
 
 
+@pytest.mark.usefixtures("a_model_behind_a_token")
 def test_a_changed_speaker_count_does_not_reuse_the_diarization(tmp_path):
     log: list[str] = []
     job = make_job(audio_file(tmp_path / "memos"), tweak(Settings(), max_speakers=2),
@@ -703,6 +804,7 @@ def test_a_changed_speaker_count_does_not_reuse_the_diarization(tmp_path):
     assert any("speaker count changed" in m for m in log)
 
 
+@pytest.mark.usefixtures("a_model_behind_a_token")
 def test_diarization_with_no_recorded_fingerprint_is_redone(tmp_path):
     job = make_job(audio_file(tmp_path / "memos"))
     write_diar_cache(job)
@@ -871,6 +973,7 @@ def test_the_swift_side_spells_it_the_same_way():
     assert f'"{pipeline.ERR_NO_TOKEN}"' in engine.read_text(encoding="utf-8")
 
 
+@pytest.mark.usefixtures("a_model_behind_a_token")
 def test_the_missing_token_error_carries_the_marker(tmp_path):
     job = make_job(audio_file(tmp_path / "memos"))
     with pytest.raises(RuntimeError) as err:
@@ -880,6 +983,8 @@ def test_the_missing_token_error_carries_the_marker(tmp_path):
     # The app strips the marker and shows the rest, so the rest has to be useful.
     human = message.replace(pipeline.ERR_NO_TOKEN, "").strip()
     assert "scriba token" in human and len(human) > 20
+    # The page it sends the person to is the one of the model in use, whichever that is.
+    assert f"hf.co/{pipeline.diarize.DIARIZATION_MODEL}" in human
 
 
 def test_err_mark_is_exactly_this_string():

@@ -464,6 +464,7 @@ pre { font: 400 max(1.0625rem, var(--note) * 0.9)/1.6 ui-monospace, "SF Mono", M
     <p class="you">What’s in this recording?</p>
     <nav aria-label="On this page">
       <ul>
+        <li><a href="#film">Film</a></li>
         <li><a href="https://github.com/nerln/scriba">GitHub</a></li>
       </ul>
     </nav>
@@ -633,10 +634,21 @@ pre { font: 400 max(1.0625rem, var(--note) * 0.9)/1.6 ui-monospace, "SF Mono", M
   </div>
 </section>
 
+<!-- the film -->
+<section id="film">
+  <div class="pair">
+    <div>
+      <div class="row"><p class="who you">You<span class="colon">:</span></p> <p class="you">Is there a film?</p></div>
+      <h2 class="scriba reply row" data-speaks><span class="who">scriba<span class="colon">:</span></span> <span class="says">Yes,<br>26 seconds.</span></h2>
+    </div>
+    <div class="poster glass"><video controls playsinline preload="none" width="1920" height="1080" poster="film/poster.jpg" src="film/scriba.mp4" aria-label="The film of scriba, 26 seconds"></video></div>
+  </div>
+</section>
+
 <!-- installing it -->
 <section id="install">
   <div class="row"><p class="who you">You<span class="colon">:</span></p> <p class="you">How do I install it?</p></div>
-  <h2 class="scriba reply row" data-speaks><span class="who">scriba<span class="colon">:</span></span> <span class="says">In four steps.</span></h2>
+  <h2 class="scriba reply row" data-speaks><span class="who">scriba<span class="colon">:</span></span> <span class="says">In three steps.</span></h2>
   <div class="row live"><p class="note wide">There is no installer to click: you copy these lines into Terminal, on a Mac with Apple Silicon. The app runs on macOS 14 or later, but building it takes macOS 15.6 and Apple’s developer tools 26. It takes a few gigabytes.</p></div>
   <ol class="terminal glass" role="list">
     <li><pre>brew install ffmpeg python@3.11</pre><p class="note">ffmpeg opens the audio and the video files. The Python that comes from Apple is too old: scriba needs 3.10 or newer. Both come from <a href="https://brew.sh">Homebrew</a>.</p></li>
@@ -644,8 +656,7 @@ pre { font: 400 max(1.0625rem, var(--note) * 0.9)/1.6 ui-monospace, "SF Mono", M
 ~/.venvs/scriba/bin/pip install git+https://github.com/nerln/scriba</pre><p class="note">scriba and its libraries, in a folder of their own.</p></li>
     <li><pre>git clone https://github.com/nerln/scriba ~/scriba
 cd ~/scriba/macapp &amp;&amp; ./build.sh &amp;&amp; open Scriba.app
-echo ~/.venvs/scriba/bin/python; echo ~/scriba</pre><p class="note">The app, built on your Mac. The last line prints two paths. Paste them in the app, in Settings: the first under Python interpreter, the second under scriba package folder.</p></li>
-    <li><p>Accept the conditions of <a href="https://huggingface.co/pyannote/speaker-diarization-community-1">the model</a> and make a <a href="https://huggingface.co/settings/tokens">token</a> of type Read.</p><p class="note">The model that tells the voices apart is free, and its authors ask for a Hugging Face account. Paste the token in the app, in Settings, under pyannote token.</p></li>
+echo ~/.venvs/scriba/bin/python</pre><p class="note">The app, built on your Mac. The last line prints a path: paste it in the app, in Settings, under Python interpreter.</p></li>
   </ol>
   <div class="row"><div class="out">
     <a class="go" href="https://github.com/nerln/scriba">scriba on GitHub</a>

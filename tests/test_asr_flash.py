@@ -198,11 +198,13 @@ def whisperx_stand_in(monkeypatch):
 
     class WhisperModel:
         def __init__(self, name, **kwargs):
+            self.kwargs = kwargs
             seen.models.append((name, kwargs))
 
     def load_model(name, **kwargs):
         seen.loads.append((name, kwargs))
-        pipeline = FakePipeline(error=seen.refusal if "model" in kwargs else None)
+        flash = getattr(kwargs["model"], "kwargs", {}).get("flash_attention")
+        pipeline = FakePipeline(error=seen.refusal if flash else None)
         seen.pipelines.append(pipeline)
         return pipeline
 
@@ -219,6 +221,8 @@ def whisperx_stand_in(monkeypatch):
 
 def test_with_flash_the_model_is_built_here_with_the_option(whisperx_stand_in):
     """whisperx.load_model cannot pass a word down to ctranslate2, a model can."""
+    from whisperx.asr import WhisperModel
+
     seen = whisperx_stand_in
     s = Settings(model="large-v3")
     asr._load_whisper(s, "mps", "float16", "es", 4, flash=True)
@@ -228,18 +232,21 @@ def test_with_flash_the_model_is_built_here_with_the_option(whisperx_stand_in):
     assert built == {"device": "mps", "compute_type": "float16", "cpu_threads": 4,
                      "flash_attention": True}
     (_, loaded), = seen.loads
-    assert type(loaded["model"]).__name__ == "WhisperModel"
+    assert isinstance(loaded["model"], WhisperModel)
     # The pipeline around it is the one whisperX would have made.
     assert loaded["device"] == "mps" and loaded["compute_type"] == "float16"
     assert loaded["language"] == "es" and loaded["threads"] == 4
 
 
-def test_without_flash_whisperx_builds_the_model_as_before(whisperx_stand_in):
+def test_without_flash_the_model_is_built_without_the_word(whisperx_stand_in):
+    """Built here all the same, for the check for loops, and never told flash=False:
+    a ctranslate2 from before the option would refuse the keyword."""
     seen = whisperx_stand_in
-    asr._load_whisper(Settings(), "mps", "float16", None, 4, flash=False)
-    assert seen.models == []
+    asr._load_whisper(Settings(), "cpu", "int8", None, 4, flash=False)
+    (_, built), = seen.models
+    assert built == {"device": "cpu", "compute_type": "int8", "cpu_threads": 4}
     (_, loaded), = seen.loads
-    assert "model" not in loaded
+    assert loaded["model"].kwargs is built
 
 
 # --------------------------------------------------------------------------- #
@@ -361,7 +368,8 @@ def test_transcribe_on_a_released_build_is_what_it_was(ct2, whisperx_stand_in, c
 
     asr.transcribe(Path("memo.wav"), Settings(align=False, language="es"), progress=False)
 
-    assert seen.models == [] and len(seen.loads) == 1
+    (_, built), = seen.models
+    assert "flash_attention" not in built and len(seen.loads) == 1
     out = capsys.readouterr().out
     assert "on Metal (float16)" in out and "FlashAttention" not in out
 
@@ -377,9 +385,8 @@ def test_transcribe_keeps_the_recording_when_the_build_refuses(ct2, whisperx_sta
                        progress=False)
 
     assert t.segments == [{"text": "hola"}]
-    first, second = seen.loads
-    assert "model" in first[1] and "model" not in second[1]
-    assert len(seen.models) == 1
+    first, second = (built for _, built in seen.models)
+    assert first["flash_attention"] is True and "flash_attention" not in second
     assert seen.pipelines[0].unloaded is True
     assert "starting again without" in capsys.readouterr().out
 

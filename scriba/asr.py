@@ -11,16 +11,22 @@ import contextlib
 import json
 import logging
 import os
+import re
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from . import earlier, recipes
 from .config import Settings, write_atomic
 
-# Priming prompt: it shows whisper an example of the punctuation and accents we want.
-# This is not "prompt magic". It conditions the decoder on the right register
-# (spoken Italian, punctuated, with capital letters) and cuts down on the
-# all-lowercase, comma-free transcripts that make the markdown unreadable.
+# The prompts scriba put in front of every window until 24 December 2026, to show
+# whisper the punctuation and accents we wanted. They cost more than they gave: over a
+# stretch with no speech whisper says the end of the prompt back, and asked for the times
+# as well it does so in a loop, ten or fourteen times over. No first reading has them any
+# more. They are for the second reading of a window that came out bare (`is_bare`), where
+# there is speech and only the punctuation is taken, and for `asr_timestamps = false`,
+# which reproduces what scriba did then, to measure against.
 DEFAULT_INITIAL_PROMPTS = {
     "it": ("Registrazione di una conversazione in italiano fra più persone. "
            "Trascrizione fedele, con punteggiatura, maiuscole e accenti corretti. "
@@ -235,13 +241,21 @@ def _cpu_threads(requested: int) -> int:
         return max((os.cpu_count() or 4) // 2, 1)
 
 
+def initial_prompt_for(s: Settings) -> str | None:
+    """What goes in front of every window: what the person wrote, or nothing."""
+    if s.initial_prompt is not None:
+        return s.initial_prompt or None
+    return None if s.asr_timestamps else DEFAULT_INITIAL_PROMPTS.get(s.language)
+
+
 def build_asr_options(s: Settings) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "beam_size": s.beam_size,
         "best_of": s.beam_size,
-        # The temperature fallback is the safety net against loops: if greedy
-        # decoding produces text that is too compressible (repetitions) or too
-        # unlikely, it retries hotter. Removing it makes the output unstable.
+        # whisperX takes these and its batched decoder reads none of them: not the
+        # temperatures, nor the log-prob and no-speech limits, nor best_of. They are
+        # passed for the day it does. The compression limit is the exception, because
+        # `_windows_model` reads it.
         "temperatures": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] if s.temperature_fallback else [0.0],
         "compression_ratio_threshold": s.compression_ratio_threshold,
         "log_prob_threshold": s.log_prob_threshold,
@@ -250,10 +264,19 @@ def build_asr_options(s: Settings) -> dict[str, Any]:
         # own previous output and falls into repetition loops during long pauses.
         # That is the classic failure on voice memos full of silences.
         "condition_on_previous_text": s.condition_on_previous_text,
-        "initial_prompt": (s.initial_prompt if s.initial_prompt is not None
-                           else DEFAULT_INITIAL_PROMPTS.get(s.language)),
+        "initial_prompt": initial_prompt_for(s),
         "hotwords": ", ".join(s.hotwords) if s.hotwords else None,
         "suppress_numerals": False,
+        # whisperX asks whisper for the words alone, with no times between them, and
+        # in that mode large-v3 leaves sentences out: it writes the first stretch of
+        # a window, jumps to one it likes better, or stops, and nothing in the output
+        # says so. Asked to write the times as well it goes through the window in
+        # order. The times themselves are thrown away: the aligner places the words.
+        # Two things this does not cure. It can stop at the last phrase that ends
+        # inside the window and leave the rest to a next pass whisperX never makes
+        # (the last seconds, in windows cut in the middle of a sentence). And it loops
+        # more, which `_windows_model` watches for.
+        "without_timestamps": not s.asr_timestamps,
     }
     return opts
 
@@ -312,58 +335,300 @@ def transcribe(
     gc.collect()
 
     word_level = False
+    # Never on Metal. Every sentence is a tensor of another length, Metal keeps a compiled
+    # graph for each, and the memory only grows: on a meeting of 16 minutes it went from 3
+    # GB to 10 in half a minute, and the five recordings of an hour or more had come out
+    # without word times. The CPU takes as long (37 s for those 16 minutes) in 1.4 GB.
     if s.align:
+        where, align_model = "cpu" if device == "mps" else device, None
         try:
             # The trailing colon matters: the app detects this phase from the
-            # "alignment:" prefix, and the failure message below deliberately does
+            # "alignment:" prefix, and the failure messages below deliberately do
             # not carry it. Without that distinction the app would announce
             # "aligning" at the exact moment alignment gave up.
             print(f"[scriba] alignment: word-level timestamps ({language})")
             align_model, metadata = whisperx.load_align_model(
-                language_code=language, device=device
+                language_code=language, device=where
             )
             result = whisperx.align(
-                result["segments"], align_model, metadata, audio, device,
+                result["segments"], align_model, metadata, audio, where,
                 return_char_alignments=False, print_progress=progress,
             )
             word_level = True
-            del align_model
-            gc.collect()
-            _empty_mps_cache()
-        except Exception as exc:  # pragma: no cover - depends on the network
+        except Exception as exc:
             # Alignment is an improvement, not a requirement: without it the
             # timestamps stay whisper's (coarser) ones and diarization works
             # per segment instead of per word.
             print(f"[scriba] alignment failed ({exc}); continuing without word-level timestamps")
+        finally:
+            del align_model
+            gc.collect()
+            _empty_mps_cache()
 
     return Transcript(segments=result["segments"], language=language, word_level=word_level)
 
 
+def compression_ratio(text: str) -> float:
+    """How many times smaller the text gets when compressed, as whisper measures it.
+
+    Speech stays under 2.4. A phrase said over and over goes far above it.
+    """
+    raw = text.encode()
+    return len(raw) / len(zlib.compress(raw)) if raw else 0.0
+
+
+# Words as they are said: "c'è" and "uh-huh" are one each.
+_WORD = re.compile(r"\w+(?:['’-]\w+)*")
+# A run is one phrase said this many times without a break, and long enough that a
+# person saying it that often would be strange: "grazie" six times is a goodbye. A
+# whole sentence of eight words or more needs fewer.
+_TIMES, _TIMES_LONG, _LONG = 5, 3, 8
+_RUN_WORDS, _RUN_CHARS = 10, 60
+# How many sayings stay when a run is cut down: enough to read as a repetition.
+_KEPT = 3
+
+
+@dataclass(frozen=True)
+class Run:
+    said: str       # the phrase, lower case and without punctuation
+    times: int
+    words: int
+    start: int      # where it starts, where its third saying ends, where it ends
+    kept: int
+    end: int
+
+
+def runs(text: str) -> list[Run]:
+    """The places where one phrase is said over and over, in order."""
+    found = list(_WORD.finditer(text))
+    words = [w.group().lower() for w in found]
+    out: list[Run] = []
+    i = 0
+    while i < len(words):
+        for size in range(1, (len(words) - i) // _TIMES_LONG + 1):
+            phrase, times = words[i:i + size], 1
+            while words[i + times * size:i + (times + 1) * size] == phrase:
+                times += 1
+            to = i + times * size
+            enough = _TIMES if size < _LONG else _TIMES_LONG
+            if times < enough or (times * size < _RUN_WORDS and
+                                  found[to - 1].end() - found[i].start() < _RUN_CHARS):
+                continue
+            kept = found[i + _KEPT * size - 1].end()
+            # A loop stops where the tokens run out, which is often half way through.
+            if to < len(words) and words[to:] == phrase[:len(words) - to]:
+                to = len(words)
+            out.append(Run(" ".join(phrase), times, times * size, found[i].start(), kept,
+                           found[to - 1].end()))
+            i = to
+            break
+        else:
+            i += 1
+    # The same thing where there are no words to count: "hahaha" as one, a row of
+    # notes or dots, scripts that put no space between words.
+    for m in re.finditer(r"(.{1,60}?)\1{4,}", text, re.S):
+        unit, whole = m.group(1), m.group()
+        if (len(whole) < _RUN_CHARS or any(c.isdigit() for c in unit)
+                or any(r.start < m.end() and m.start() < r.end for r in out)):
+            continue
+        times = len(whole) // len(unit)
+        out.append(Run(unit.strip().lower(), times, times, m.start(),
+                       m.start() + _KEPT * len(unit), m.end()))
+    return sorted(out, key=lambda r: r.start)
+
+
+def is_loop(text: str, limit: float) -> bool:
+    """Whether a window is worth decoding twice, because it says one thing over and over.
+
+    Whisper's own test is the compression ratio of the whole window, and it misses a
+    short loop between good sentences: seventeen times the same word, in the place of
+    something somebody said, still compressed under the limit. So a run counts too.
+
+    It is a reason to look twice and nothing more. People repeat themselves, sing, count
+    votes and laugh, and some scripts compress past the limit saying ordinary things.
+    """
+    return compression_ratio(text) > limit or bool(runs(text))
+
+
+def _cut(text: str, which: list[Run], *, whole: bool = False) -> str:
+    """The text with these runs brought down to three sayings, or taken out whole."""
+    out, at = [], 0
+    for r in which:
+        out.append(text[at:r.start if whole else r.kept])
+        at = r.end
+    return "".join(out) + text[at:]
+
+
+def best_reading(first: str, second: str) -> str:
+    """Which of two readings of a window to keep, and with how much of its loop.
+
+    `first` has the times and may loop. `second` is words alone, the way that skips: it
+    can come back empty, or two words long. So the one kept is the one that says more
+    outside its loops, `first` can never end up as nothing, and a window that is a loop
+    and nothing else gives way to whatever the second reading heard.
+
+    A run both readings have, with about the same number of sayings, was said: a count
+    of hands, a breathing exercise. A decoder that is stuck stops where its tokens run
+    out, not where the other one stopped. Those stay as they are; the rest are cut.
+    """
+    ones, twos = runs(first), runs(second)
+
+    def said(r: Run, others: list[Run]) -> bool:
+        return r.words <= 40 and any(
+            r.said == o.said and abs(r.times - o.times) <= max(1, r.times // 5) for o in others)
+
+    ones = [r for r in ones if not said(r, twos)]
+    twos = [r for r in twos if not said(r, runs(first))]
+
+    def content(text: str, loops: list[Run]) -> int:
+        # Compressed length: repeating does not raise it, and it needs no word count,
+        # which means nothing where words are not written apart.
+        rest = _cut(text, loops, whole=True).strip(" .,;:!?¿¡…-♪")
+        return len(zlib.compress(rest.encode())) if rest else 0
+
+    if second.strip() and content(second, twos) >= content(first, ones):
+        return _cut(second, twos)
+    return _cut(first, ones)
+
+
+_MARK = re.compile(r"[.,;:?!…¿¡。，、？！]")
+# The longest stretch without a mark in seven recordings read with a prompt was 20 to 33
+# words, and 50 in one.
+_BARE_WORDS, _BARE_STRETCH = 12, 35
+
+
+def is_bare(text: str) -> bool:
+    """Whether a window came out as words in a row, without capitals or without marks.
+
+    Without a prompt large-v3 falls into this now and then, for a whole window: in one
+    recording it was four words out of ten. The words are right and nobody can read them.
+    """
+    if len(text.split()) < _BARE_WORDS or text.upper() == text.lower():
+        return False
+    return text == text.lower() or max(
+        len(piece.split()) for piece in _MARK.split(text)) >= _BARE_STRETCH
+
+
+def dressed(words: str, reading: str) -> str:
+    """`words`, with the capitals and the marks that `reading` gives to the same ones.
+
+    No word comes in and none goes out: the second reading has a prompt in front of it,
+    and a prompt is what whisper says back when it hears nothing. Where the two disagree
+    the first stays as it is, and a sign is part of the word: 50% is not 50, 3,5 is not
+    35, -5 is not 5. Only the marks around a word are left out when two are compared.
+    """
+    from difflib import SequenceMatcher
+
+    def plain(token: str) -> str:
+        # What opens comes off the front and what closes off the end, so .5 keeps its
+        # point. The apostrophe stays: po' and '90 have one.
+        return token.replace("’", "'").lstrip('¿¡"«“([…').rstrip('.,;:?!…"»”)]').lower()
+
+    ours, theirs = words.split(), reading.split()
+    blocks = SequenceMatcher(None, [plain(w) for w in ours], [plain(w) for w in theirs],
+                             autojunk=False).get_matching_blocks()
+    for a, b, size in blocks:
+        for i in range(size):
+            if plain(ours[a + i]):
+                ours[a + i] = theirs[b + i]
+    lead = words[:len(words) - len(words.lstrip())]
+    return lead + " ".join(ours)
+
+
+def _windows_model():
+    """whisperX's model, with the check for loops that whisperX leaves out.
+
+    Whisper's own transcriber looks at every window it decodes and, when the text is
+    too repetitive, decodes it again. whisperX decodes windows in batches and does not
+    look, so `compression_ratio_threshold` reaches it and nothing happens. Writing the
+    times is where large-v3 falls into loops, so a window that comes out as one is
+    decoded once more the other way, words alone: that is the way that leaves things
+    out, but it hardly ever loops. `best_reading` picks between the two.
+
+    A window without punctuation is decoded once more too, with a prompt that has some,
+    and gives its marks and capitals to the words there are (`dressed`).
+    """
+    from dataclasses import replace
+
+    from whisperx.asr import WhisperModel
+
+    class WindowsModel(WhisperModel):
+        def generate_segment_batched(self, features, tokenizer, options, encoder_output=None):
+            out = super().generate_segment_batched(features, tokenizer, options, encoder_output)
+            limit = options.compression_ratio_threshold
+            if options.without_timestamps or not limit:
+                return out
+            loops = [i for i, text in enumerate(out["text"]) if is_loop(text, limit)]
+            if loops:
+                try:
+                    again = super().generate_segment_batched(
+                        features[loops], tokenizer, replace(options, without_timestamps=True))
+                except Exception as exc:
+                    # `_run_whisper` starts over for this one. Any other, and there is
+                    # a reading in hand: the recording is not lost for a second look.
+                    if "FlashAttention" in str(exc):
+                        raise
+                    print("[scriba] transcription: the second look at a loop failed "
+                          f"({exc}); keeping the first")
+                    again = {"text": [""] * len(loops),
+                             "avg_logprob": [out["avg_logprob"][i] for i in loops]}
+                for i, text, score in zip(loops, again["text"], again["avg_logprob"]):
+                    chosen = best_reading(out["text"][i], text)
+                    if chosen == text:
+                        out["avg_logprob"][i] = score
+                    out["text"][i] = chosen
+                print(f"[scriba] transcription: {len(loops)} "
+                      f"{'window' if len(loops) == 1 else 'windows'} came out as a loop "
+                      "and went through the decoder again")
+            self._dress(out, features, tokenizer, options)
+            return out
+
+        def _dress(self, out, features, tokenizer, options) -> None:
+            bare = [i for i, text in enumerate(out["text"]) if is_bare(text)]
+            prompt = DEFAULT_INITIAL_PROMPTS.get(getattr(tokenizer, "language_code", ""))
+            if not bare or options.initial_prompt or not prompt:
+                return      # in another language there is no prompt that was measured
+            try:
+                again = super().generate_segment_batched(
+                    features[bare], tokenizer, replace(options, initial_prompt=prompt))
+            except Exception as exc:
+                if "FlashAttention" in str(exc):
+                    raise
+                print("[scriba] transcription: the second look at the punctuation failed "
+                      f"({exc}); keeping the words as they are")
+                return
+            for i, text in zip(bare, again["text"]):
+                out["text"][i] = dressed(out["text"][i], text)
+            print(f"[scriba] transcription: {len(bare)} "
+                  f"{'window' if len(bare) == 1 else 'windows'} came out without "
+                  "punctuation and took it from a second reading")
+
+    return WindowsModel
+
+
 def _load_whisper(s, device: str, compute_type: str, language: str | None,
                   threads: int, *, flash: bool):
-    """The whisperX pipeline, around a model that has FlashAttention when asked.
+    """The whisperX pipeline, around a model built here.
 
-    whisperx.load_model builds the faster-whisper model itself and has no argument
-    that reaches ctranslate2. It does take a model somebody else built, and
-    faster-whisper hands the keywords it does not know down to ctranslate2, so the
-    model is built here, the way whisperX would have, with the one extra word.
+    whisperx.load_model builds the model itself, and takes one somebody else built.
+    Building it here is what puts the check for loops in (`_windows_model`), and it is
+    the only way to FlashAttention: load_model has no argument that reaches ctranslate2,
+    and faster-whisper hands the keywords it does not know down to it.
     """
     import whisperx
 
-    extra = {}
-    if flash:
-        from whisperx.asr import WhisperModel
-        extra["model"] = WhisperModel(s.model, device=device, compute_type=compute_type,
-                                      cpu_threads=threads, flash_attention=True)
+    extra = {"flash_attention": True} if flash else {}
+    model = _windows_model()(s.model, device=device, compute_type=compute_type,
+                             cpu_threads=threads, **extra)
     return whisperx.load_model(
         s.model,
         device=device,
         compute_type=compute_type,
         language=language,
         asr_options=build_asr_options(s),
-        vad_options={"vad_onset": s.vad_onset, "vad_offset": s.vad_offset},
+        vad_options={k: recipes.in_force(s, k) for k in ("vad_onset", "vad_offset")},
         threads=threads,
-        **extra,
+        model=model,
     )
 
 
@@ -451,8 +716,17 @@ def transcribe_to_file(wav: str, settings: dict[str, Any], out: str, *,
     report(f"transcription: {s.model} in {s.language} "
            f"({'Metal' if device == 'mps' else 'CPU'}, {compute})")
     t = transcribe(Path(wav), s)
-    write_atomic(Path(out), json.dumps(
-        {"segments": t.segments, "language": t.language, "word_level": t.word_level},
+    # Here and not in the parent: this is the moment the old words go, and a run that
+    # fails before it has replaced nothing.
+    if recipes.on_disk(Path(out).parent) != recipes.fingerprint(s):
+        earlier.keep_version(Path(out).parent, report)
+    _write(t, s, Path(out))
+
+
+def _write(t: Transcript, s: Settings, out: Path) -> None:
+    write_atomic(out, json.dumps(
+        {"segments": t.segments, "language": t.language, "word_level": t.word_level,
+         "made_with": recipes.sign(s)},
         ensure_ascii=False,
     ))
 
@@ -471,11 +745,7 @@ def transcribe_many_to_files(items: list[dict[str, str]], settings: dict[str, An
         s = Settings(**{**settings, "language": item["language"]})
         report(f"transcription: {item.get('label', Path(item['wav']).stem)} "
                f"in {item['language']}")
-        t = transcribe(Path(item["wav"]), s, progress=False)
-        write_atomic(Path(item["out"]), json.dumps(
-            {"segments": t.segments, "language": t.language, "word_level": t.word_level},
-            ensure_ascii=False,
-        ))
+        _write(transcribe(Path(item["wav"]), s, progress=False), s, Path(item["out"]))
 
 
 def _transcribe_apple(wav: Path, s: Settings, *, progress: bool = True) -> Transcript:

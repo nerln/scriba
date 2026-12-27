@@ -1112,6 +1112,57 @@ def test_an_explicitly_requested_language_short_circuits_detection(tmp_path, mon
     assert job.saved and job.saved[-1]["language"] == "es"
 
 
+def test_choosing_the_language_forgets_the_guess_it_answers(tmp_path):
+    """Run on "auto", found to be the wrong one, run again with it said: the page and the
+    app read the confidence, and it was about the language nobody is using any more."""
+    job = _bare_job(tmp_path, "es")
+    job.state = {"language": "gl", "language_confidence": 0.29, "language_agreement": 0.43,
+                 "language_strength": 0.68, "language_samples": [[9.0, "gl", 0.68]]}
+
+    job.detect_language()
+
+    assert job.state == {"language": "es", "language_note": "set by hand"}
+
+
+def _guess(language, *heard, **more):
+    """What the state holds after a detection: agreement and strength from the windows."""
+    ours = [p for code, p in heard if code == language]
+    agreement, strength = sum(ours) / sum(p for _, p in heard), sum(ours) / len(ours)
+    return {"language": language, "language_note": "...",
+            "language_samples": [[30.0 * i, code, p] for i, (code, p) in enumerate(heard)],
+            "language_agreement": agreement, "language_strength": strength,
+            "language_confidence": agreement * strength, **more}
+
+
+def test_second_thoughts_name_what_else_was_heard():
+    state = _guess("gl", ("gl", 0.7), ("es", 0.6), ("gl", 0.66), ("pt", 0.5), ("es", 0.4))
+    assert lang.second_thoughts(state) == ["es", "pt"]
+    noise = _guess("gl", ("gl", 0.7), ("es", 0.6), ("gl", 0.66), ("nn", 0.3), ("es", 0.6))
+    assert lang.second_thoughts(noise) == ["es"]
+
+
+def test_second_thoughts_without_another_candidate():
+    """Every window agreed and none was sure: a doubt, with nobody else to name."""
+    assert lang.second_thoughts(_guess("en", ("en", 0.33), ("en", 0.31))) == []
+
+
+def test_no_second_thoughts_about_a_sure_or_a_chosen_language():
+    # 79% in every window is what `reliable` holds back and a page should not: the log
+    # gets the advice, the reader gets the language.
+    assert lang.second_thoughts(_guess("es", ("es", 0.79), ("es", 0.79))) is None
+    assert lang.second_thoughts({"language": "es"}) is None
+    chosen = _guess("es", ("gl", 0.5), ("es", 0.4), language_note="set by hand")
+    assert lang.second_thoughts(chosen) is None
+
+
+def test_an_old_state_kept_the_agreement_alone():
+    """Five windows at 0.33 agreed completely, and the confidence they left was 1.0."""
+    old = _guess("en", *[("en", 0.33)] * 5)
+    del old["language_agreement"], old["language_strength"]
+    old["language_confidence"] = 1.0
+    assert lang.second_thoughts(old) == []
+
+
 def test_auto_still_runs_the_vote(tmp_path, monkeypatch):
     calls = []
 
@@ -1514,6 +1565,45 @@ def test_a_missing_file_yields_no_date_and_no_claim(tmp_path):
 
     assert when is None
     assert source == ""      # nothing is asserted about a file that is not there
+
+
+def _written(tmp_path, monkeypatch, when: datetime) -> Path:
+    src = tmp_path / "file.m4a"
+    src.write_bytes(b"\0")
+
+    class _Stat:
+        st_birthtime = st_mtime = when.timestamp()
+
+    _patch_stat(monkeypatch, src, _Stat())
+    return src
+
+
+def test_a_copy_does_not_pass_the_moment_of_its_conversion_for_the_conversation(
+        tmp_path, monkeypatch):
+    """Regression. `afconvert` writes the time it ran as creation_time. Half an hour of
+    conversation complete two seconds after it began was not recorded, it was converted."""
+    src = _written(tmp_path, monkeypatch, datetime(2026, 11, 8, 22, 57, 10))
+    info = _info(src, "2026-11-08T22:57:08")
+    info.duration = 1800.0
+
+    assert audio.recorded_at(info) == (datetime(2026, 11, 8, 22, 57, 8), "file converted")
+
+
+def test_a_file_as_old_as_it_is_long_was_recorded(tmp_path, monkeypatch):
+    src = _written(tmp_path, monkeypatch, datetime(2026, 3, 11, 9, 44, 9))
+    info = _info(src, "2026-03-11T09:14:07")
+    info.duration = 1800.0
+    assert audio.recorded_at(info)[1] == "recorded"
+
+
+@pytest.mark.parametrize("signed", ["device", "memo_uuid"])
+def test_what_the_recorder_signed_is_believed(tmp_path, monkeypatch, signed):
+    """A transfer can set the file's own times to the start of the recording."""
+    src = _written(tmp_path, monkeypatch, datetime(2026, 3, 11, 9, 14, 7))
+    info = _info(src, "2026-03-11T09:14:07")
+    info.duration = 1800.0
+    setattr(info, signed, "com.example.recorder")
+    assert audio.recorded_at(info)[1] == "recorded"
 
 
 def _patch_stat(monkeypatch, target: Path, fake_stat):

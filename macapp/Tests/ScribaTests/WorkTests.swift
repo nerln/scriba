@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import Foundation
 import Testing
+import UserNotifications
 
 @testable import Scriba
 
@@ -72,7 +73,7 @@ struct StayAwakeTests {
         #expect(power.held == 1)
     }
 
-    @Test("the reason the system shows is one fixed sentence about no recording in particular")
+    @Test("the reason the system shows is one fixed sentence that names no recording")
     func fixedReason() {
         let power = FakeAssertion()
         let awake = power.awake()
@@ -160,6 +161,13 @@ struct SystemNotifierTests {
         notifier.post(BatchNotice.Text(title: "Scriba", body: "1 transcribed"))
         await idle(0.1)
     }
+
+    @Test("with Scriba the active app a recording in trouble is still shown, and the end of a run is not")
+    func whileActive() {
+        let trouble = SystemNotifier.whileActive(SystemNotifier.microphoneIdentifier)
+        #expect(trouble.contains(.banner) && trouble.contains(.sound))
+        #expect(SystemNotifier.whileActive(SystemNotifier.identifier).isEmpty)
+    }
 }
 
 // MARK: - the input changing under a recording
@@ -169,11 +177,12 @@ struct SystemNotifierTests {
 /// started again.
 final class FakeEngine: RecordingEngine {
     var format: AVAudioFormat?
+    var inputName: String?
     var startFailures = 0
     private(set) var starts = 0
     private(set) var stops = 0
     private(set) var tapFormat: AVAudioFormat?
-    private var block: AVAudioNodeTapBlock?
+    fileprivate var block: AVAudioNodeTapBlock?
     private(set) var running = false
     var onConfigurationChange: (() -> Void)?
 
@@ -217,10 +226,19 @@ final class FakeEngine: RecordingEngine {
     }
 }
 
+extension FakeEngine {
+    /// The same, with sound made by the test.
+    func deliver(_ buffer: AVAudioPCMBuffer) {
+        guard running, let block else { return }
+        block(buffer, AVAudioTime(sampleTime: 0, atRate: buffer.format.sampleRate))
+    }
+}
+
 /// A live transcriber that records what it was given.
 final class FakeLive: LiveTranscribing {
     var onFinal: ((String) -> Void)?
     var onGuess: ((String) -> Void)?
+    var onFailure: ((Error) -> Void)?
     var canFollow = true
     /// How long finishing takes, as the real analyzer takes about a second.
     var finishTakes: Double = 0
@@ -246,7 +264,7 @@ struct InputChangeTests {
     }
 
     /// A folder of its own, so nothing is written under the real home.
-    /// And a defaults domain of its own: the live text switch is one key, and
+    /// And a defaults domain of its own: the live text switch is one setting, and
     /// tests that run side by side must not turn it on for each other.
     final class Folder {
         let url = FileManager.default.temporaryDirectory
@@ -271,8 +289,16 @@ struct InputChangeTests {
                                 microphoneAllowed: { true },
                                 makeLive: { _, _ in live! })
         recorder.restartPause = 0.01
+        recorder.restartAttempts = 3
+        // Nobody looks at it by itself: on a busy Mac the seconds between two steps
+        // of a test would pass for a microphone that has gone quiet, and at the end
+        // for a Mac that slept.
+        recorder.watchPause = 3600
+        recorder.gapAllowed = 3600
         if live != nil { recorder.liveTextEnabled = true }
         await recorder.start(language: "en")
+        // The live text joins a recording that is already running.
+        if live != nil { #expect(await eventually { recorder.hasLiveText }) }
         return recorder
     }
 
@@ -431,7 +457,7 @@ struct InputChangeTests {
         #expect(recorder.warning?.contains("disconnected") == true)
     }
 
-    @Test("a recording too short to keep is dropped, and the warning says both things")
+    @Test("a recording under a second stays out of the list, its file stays on disk, and the warning says both things")
     func tooShortToKeep() async throws {
         let folder = Folder()
         let engine = FakeEngine(format: Self.format(48_000))
@@ -447,7 +473,11 @@ struct InputChangeTests {
         #expect(ended.map { $0 == nil } == [true])
         #expect(recorder.warning?.contains("disconnected") == true)
         #expect(recorder.warning?.contains("under a second") == true)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.url.path).isEmpty)
+        // Nothing with sound in it is ever deleted.
+        let left = try FileManager.default.contentsOfDirectory(atPath: folder.url.path)
+        #expect(left.count == 1)
+        let file = try AVAudioFile(forReading: folder.url.appendingPathComponent(try #require(left.first)))
+        #expect(file.length > 10_000)
     }
 
     @Test("pressing Stop while a restart is waiting to be tried again ends it quietly")
@@ -474,31 +504,45 @@ struct InputChangeTests {
         #expect(engine.starts <= 2)
     }
 
-    @Test("a second Stop while the first is finishing waits for it, and gets the same file, closed")
+    @Test("Stop closes the file at once, whatever the live text is still doing, and a second Stop has nothing to undo")
     func secondStopWaits() async throws {
         let folder = Folder()
         let engine = FakeEngine(format: Self.format(48_000))
         let live = FakeLive()
-        live.finishTakes = 0.4
+        live.finishTakes = 60                    // a speech model that does not come back
         let recorder = await Self.recording(folder, engine: engine, live: live)
         await Self.play(engine, 1.5)
 
-        let first = Task { await recorder.stop() }
-        await idle(0.1)
-        #expect(recorder.isRecording)            // the first is waiting for the live text
-        let second = await recorder.stop()
-        // Back only now, with the stop over: the file closed at its real length.
-        #expect(live.finished)
+        let url = try #require(await recorder.stop())
+        // Back with the live text still finishing, and the file closed at its real length.
+        #expect(!live.finished)
         #expect(!recorder.isRecording)
-        let url = try #require(second)
-        #expect(await first.value == url)
         let file = try AVAudioFile(forReading: url)
         #expect(file.length >= 70_000 && file.length <= 74_000)
-        // And nothing was deleted as "under a second" on the way.
+        // A second one has nothing to stop, and nothing is deleted as "under a second".
+        #expect(await recorder.stop() == nil)
         #expect(recorder.warning == nil)
         #expect(FileManager.default.fileExists(atPath: url.path))
-        // A third, afterwards, has nothing to stop.
-        #expect(await recorder.stop() == nil)
+    }
+
+    @Test("the last words of a live text that finishes late do not land in the next conversation")
+    func lateWordsStayOut() async throws {
+        let folder = Folder()
+        let engine = FakeEngine(format: Self.format(48_000))
+        let live = FakeLive()
+        let recorder = await Self.recording(folder, engine: engine, live: live)
+        await Self.play(engine, 1.2)
+        live.onFinal?("said in time")
+        #expect(await eventually { recorder.live.settled == "said in time" })
+        await recorder.stop()
+
+        recorder.liveTextEnabled = false
+        await recorder.start(language: "en")
+        live.onFinal?("said before")
+        await idle(0.1)
+        #expect(recorder.live.settled.isEmpty)
+        await Self.play(engine, 1.2)
+        #expect(await recorder.stop() != nil)
     }
 
     @Test("a stop that is too short to keep tells every caller the same thing")
@@ -514,6 +558,15 @@ struct InputChangeTests {
         #expect(await recorder.stop() == nil)
         #expect(await first.value == nil)
         #expect(recorder.warning?.contains("under a second") == true)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.url.path).count == 1)
+    }
+
+    @Test("a recording that never heard anything leaves no empty file behind")
+    func nothingRecorded() async throws {
+        let folder = Folder()
+        let engine = FakeEngine(format: Self.format(48_000))
+        let recorder = await Self.recording(folder, engine: engine)
+        #expect(await recorder.stop() == nil)
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder.url.path).isEmpty)
     }
 
@@ -534,7 +587,8 @@ struct InputChangeTests {
         #expect(recorder.live.unavailable == nil)
         #expect(!live.finished)
         await recorder.stop()
-        #expect(live.finished)
+        // Finished, but on its own: the stop does not wait for it.
+        #expect(await eventually { live.finished })
     }
 
     @Test("when the live text cannot follow, only the live text stops, and the pane says so")
@@ -562,11 +616,11 @@ struct InputChangeTests {
         let folder = Folder()
         let fileFormat = RecorderTests.fileFormat()
         let url = try Recorder.reserve(in: folder.url, stamp: "2026-10-06 10-00-00")
-        let file = try AVAudioFile(forWriting: url, settings: fileFormat.settings,
-                                   commonFormat: .pcmFormatInt16, interleaved: true)
+        let file = try WavFile(url: url, sampleRate: 48_000)
         let input = Self.format(48_000)
+        let mono = try #require(Recorder.mono(input))
         let tap = RecordingTap(file: file, fileFormat: fileFormat,
-                               converter: try #require(Recorder.makeConverter(from: input, to: fileFormat)),
+                               converter: try #require(Recorder.makeConverter(from: mono, to: fileFormat)),
                                inputFormat: input, live: nil, onLevel: { _, _ in })
         tap.handle(RecorderTests.tone(Self.format(44_100, 2), seconds: 0.5))
         #expect(tap.length == 0)

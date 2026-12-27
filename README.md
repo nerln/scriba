@@ -35,8 +35,8 @@ rebuilds them, so you can reproduce the whole flow without a real conversation.
 
 ## What it looks like
 
-Drop a file in and nothing happens until you say so. Transcription runs for about as
-long as the recording lasts, which is not something to start by accident.
+Drop a file in and nothing happens until you say so. A run takes up to half the length
+of the recording, which is not something to start by accident.
 
 <img src="docs/img/02-before-you-start.png" width="800" alt="A queued recording with the language and speaker-count options, and a Transcribe button">
 
@@ -54,7 +54,7 @@ window can be closed and the work carries on.
 ## Why this exists
 
 Record a conversation, transcribe it, hand the text to whatever you use for reading
-and searching. The flow is obvious. Doing it for real breaks in four places.
+and searching. The flow is obvious. Doing it for real breaks in five places.
 
 ### 1. The wrong language raises no error, it invents a text
 
@@ -130,10 +130,20 @@ Italian there is no benchmark to argue with.
 
 ### 3. Whisper's "segments" are not conversational turns
 
-Whisper cuts roughly every 30 seconds no matter who is speaking. On a seven-minute test
-file that gave 16 blocks, each one holding more than one speaker. scriba realigns at
-word level and reassembles real turns: same file, 41 turns. That is the difference
-between a list of fragments and something a person, or a model, can read.
+Whisper cuts roughly every 30 seconds no matter who is speaking, so a question and its
+answer can be one block. scriba finds the time of every word, gives each one to the voice
+that is speaking then, and cuts the line where the voice changes, nearly always at the end
+of a sentence. One person who goes on for a long time gets a new line at the end of a
+sentence too, after about a minute and a half.
+
+That cut does not catch most of the lines that hold two people. Of 37 such places it
+separates 5, and 1 of the 23 checked so far among those kept aside. What stands in its way
+comes before it. In five recordings, all of 58 minutes or more, the words had come out
+with no times, and those five hold 84 of the 178 mistakes about who is speaking that were
+counted. It seems the aligner had run out of memory on Metal there, and it now always runs
+on the CPU; none of the five has been transcribed again to check. In
+other places the diarizer does not hear the second voice, or hears it under the first, or
+gives a whole line to the wrong person. Turns it is unsure of are marked *(uncertain)*.
 
 ### 4. What reads the transcript reads prose
 
@@ -146,16 +156,18 @@ language, then turns with the name in bold and a timestamp at the start of each.
 
 Voices that could not be identified are marked as unidentified inside the document
 itself, on every line and not only in the header. Leave that out and "Voice 2" gets
-read as a person somebody knows, and confident answers get built on top of it.
+read as a person somebody knows, and confident answers get built on top of it. Speech
+with no words over it is marked too: from five seconds up it has a line at its place in
+the transcript, and the header says how much there is and where to listen.
 
 ```markdown
 # Team sync, 18 July
 
 ## Overview
 - **Duration**: 00:47:12
-- **Participants**: Ada (18:22 of speech), Rafiq (14:05 of speech)
-- **Unidentified voices**: Voice 3. A distinct person, but their name is
-  never spoken in the recording. Do not guess who they are.
+- **Participants**: Ada (18:22 of speech), Rafiq (14:05 of speech), Voice 3 (01:10 of speech)
+- **Unidentified voices**: Voice 3. A distinct person. Their name is never
+  spoken in the recording. Do not guess who they are.
 
 ## Transcript
 
@@ -175,11 +187,50 @@ changes. The transcript is as it was said, and the file names, the JSON keys, th
 SRT and VTT structure and the language code in the header are the same in every
 language, because other programs read them.
 
+### 5. Whisper leaves sentences out and does not say so
+
+Until 24 December 2026 scriba asked whisper for the words alone, which is how whisperX
+does it, because it is faster. In that mode `large-v3` skips. Given thirty seconds with
+three people in them, it writes the first stretch, jumps to one it likes better, or
+stops, and the text it returns reads as complete.
+
+Two things changed. scriba now asks for the times of each phrase as well, so whisper has
+to account for the whole window, and throws those times away, since the aligner places
+the words better. And the detector that decides which stretches whisper gets to hear at
+all was missing people across the table, so its thresholds went down, from 0.5 and 0.363
+to 0.25 and 0.15.
+
+| | Before | Now |
+|---|---|---|
+| Speech with no words over it, three real recordings | 16.9% | 11.3% |
+| Words missing, of 996 known ones | 31 | 5 |
+| Words added to them | 3 | 5 |
+
+The three recordings were never used to choose anything, and none of them came out worse.
+The known words are Spanish FLEURS clips strung into a conversation, with 513 seconds of
+real noise between them. The times alone brought the missing ones down to 8, and the
+thresholds did the rest.
+
+The third row is there because the easy way to miss fewer words is to write more of
+them. Asking for the times has a failure of its own, the loop: one line said over and
+over. It came mostly from the example sentence scriba used to put in front of every
+window to show whisper the punctuation, so that sentence is gone from the first reading,
+and a window that still comes out as a loop is decoded again the old way. A window that
+comes out without punctuation is read a second time with that sentence in front, and only
+the marks and the capitals are taken from there: the words and the figures stay those of
+the first reading.
+
+What is left out is still counted, and the document says how much and where. The two
+measures are in `tools/`: `speech-coverage.py` for your own recordings, which reads times
+and never a word, and `known-conversation.py` for the public one.
+
+`scriba settings --set asr_timestamps=false` goes back to the old way, thresholds included.
+
 ## Install
 
-macOS with Apple Silicon, Python 3.10 or newer, `ffmpeg`, and a Hugging Face account
-for the pyannote models. Set aside a few gigabytes and a few minutes: the
-dependencies pull in torch, and the first run downloads the `large-v3` weights.
+macOS with Apple Silicon, Python 3.10 or newer and `ffmpeg`. No account and no token.
+Set aside a few gigabytes and a few minutes: the dependencies pull in torch, and the
+first run downloads the `large-v3` weights.
 
 ```bash
 brew install ffmpeg
@@ -231,20 +282,35 @@ loop matters more than it looks: the path to a conda environment depends on how 
 was installed, and a launcher that hardcodes one of them fails with a message that
 never mentions scriba.
 
-The pyannote token goes into the Keychain rather than into a file:
+### The model that separates the voices comes with scriba
+
+It is pyannote's
+[speaker-diarization-community-1](https://hf.co/pyannote/speaker-diarization-community-1),
+33 MB, under CC BY 4.0. An unmodified copy is in the package, with its authors and licence
+in [ATTRIBUTION.md](scriba/models/community-1/ATTRIBUTION.md). It is read from there with
+no request to anybody, after checking that every file is the one scriba came with: a
+damaged copy stops the run before the transcription and says which file it is.
+
+Until 25 December 2026 it was downloaded from Hugging Face and took an account, a token and
+an accepted form. If you have a recording from then whose document has the words and not
+who said them, run it again: the voices are separated, the words are not transcribed a
+second time, and there is nothing to set up. A token you saved for it is no longer read.
+The app offers to remove it in Settings, and so does
+`security delete-generic-password -s scriba-hf-token`.
+
+To use another model, put its name on Hugging Face, or a folder on this Mac, in
+`SCRIBA_DIARIZATION_MODEL`. One from Hugging Face needs a token, which goes into the
+Keychain rather than into a file, and its conditions accepted with the same account:
 
 ```bash
 scriba token hf_xxxxxxxx
 ```
 
-Then accept the conditions on
-[speaker-diarization-3.1](https://hf.co/pyannote/speaker-diarization-3.1),
-[segmentation-3.0](https://hf.co/pyannote/segmentation-3.0) and
-[speaker-diarization-community-1](https://hf.co/pyannote/speaker-diarization-community-1),
-using the same account as the token. Skip that and the download fails with a bare 403
-that explains nothing. The third one matters even if you never ask for community-1:
-under pyannote 4, loading 3.1 pulls one of its files from that repository, so a single
-unaccepted licence blocks both models.
+Without that token, or with one that Hugging Face refuses, a recording is still
+transcribed. The document has the words with nobody attached to them, and says so in its
+header. Add the token whenever you like and run the recording again. A recording that
+already has its voices is refused instead, so a document with names is never replaced by
+one without.
 
 ### A note on telemetry
 
@@ -271,7 +337,11 @@ scriba dossier meeting.m4a
 # assign the names, and from here on they are remembered
 scriba name meeting.m4a SPEAKER_00=Ada SPEAKER_01=Rafiq
 
+# not Ada after all: the name goes, its voice print goes with it, and it does not come back
+scriba name meeting.m4a SPEAKER_00=
+
 scriba show meeting.m4a               # where the document went, and what else was written
+scriba export meeting.m4a             # writes the documents again, transcribing nothing
 scriba voices list                    # who is on file
 scriba watch ~/Memos                  # transcribes every audio file that lands there
 scriba jobs list                      # what has been processed, and how far it got
@@ -282,20 +352,46 @@ paths and then scrolls away, and a week later the job folder is a slug with a ha
 on the end.
 
 `watch` keeps its bookkeeping in a `.scriba-done` folder inside the folder it is
-watching, and a file that failed is recorded there too, so it is not retried on the
-next pass. Delete its entry to try it again.
+watching. A recording the app or `scriba run` has already transcribed is added to it and
+left alone. A file that failed is tried again the next time the watcher starts, or as soon
+as the file changes.
 
 `jobs list` exists because the job folder is not somewhere anybody browses. The names
 are slugs with a hash on the end, and "did I ever transcribe that one" otherwise has no
 answer short of opening files. It also shows what the disk is holding: each job keeps a
 full 16 kHz copy of the audio, about 2 MB a minute, which `jobs prune --audio` gives
-back. Transcripts and voice prints cost CPU to make and are never touched by it.
+back. Transcripts and voice prints cost CPU to make and are never touched by it, and
+neither is a recording that is being worked on. When a recording is transcribed again,
+the transcript and document from before are kept in `earlier/` in its job folder, and so
+is a document you edited by hand. Only `jobs prune --earlier` removes them.
 
 Every stage is cached under `~/.scriba/jobs/<name>/`, so redoing just the names
 re-transcribes nothing. Pass `--force asr|diar|lang|all` to rerun the stage you want.
-The number of people a run was given is remembered by the job, so a recording put
-back in the queue is heard with the same count, and `scriba name` rewrites the
-documents from what is cached without diarizing again.
+Words made by an older version of scriba are reused when you ask for another stage or
+finish an interrupted job, and the log says so. Running a finished recording again
+transcribes it the new way.
+
+The language and the number of people a run was given are remembered by the job, so a
+later command that leaves them out is heard with the same ones, and `scriba name`
+rewrites the documents from what is cached without diarizing again. In the app a
+recording put back in the queue shows them on its row, and setting the row back to
+automatic forgets them; `--as-given` does the same from a terminal.
+
+The times of the words come from a second model, one for each language. The ones for
+Italian, Spanish, French, German and Vietnamese are licensed for non-commercial use only:
+see [Licence](#licence) before using scriba at work in those languages.
+
+When the voices are separated again, with another number of people or `--force diar`, the
+labels start over. The names you typed go to whoever speaks at the same moments now. One
+whose voice is not clearly any of the new ones is on nobody: the run and the document say
+so, and the name is kept. When the file itself has another date and the same size, as after
+a copy or a restore, the voices also have to sound the same. A file of another size is
+another recording: it is transcribed from the start, and gets no names from the old one.
+
+`name`, `export`, `show` and `dossier` work from the cache, so they take a recording that
+has been moved since, by its old path or by its job folder. `name` and `export` refuse one
+whose file has changed since it was transcribed. A voice heard for less than eight seconds
+is named in the document and not learned.
 
 Transcription runs in a child process of its own. The Metal memory a model takes is
 not all given back when the model is deleted, so the diarizer used to start with
@@ -330,7 +426,10 @@ scriba conversations "fair.m4a" --language en --owner Ada
 It writes `output/conversations/` in the job folder: an `index.md` with one line per
 conversation (time of day, length, language, who, what about, next step), one file per
 conversation with its own transcript, and `conversations.json` for anything else that
-wants to read them.
+wants to read them. When the date of the file is that of a copy, the times are those in
+the recording. A page you wrote in is copied to `earlier/` before it is made again, and
+when the recording is transcribed again the index says that it describes an older
+transcript.
 
 The boundaries come from the voices. The owner of the recording is the voice with the
 most speech, or the one named with `--owner`; a conversation ends when the people
@@ -342,9 +441,17 @@ counted and not listed.
 Languages move between conversations, and the run transcribed the whole file in the
 one that won the vote. Each conversation is checked on its own audio, and the ones in
 another language are transcribed again in theirs (`--keep-language` skips that). The
-summaries come from a model on this Mac through Ollama (`--model`, default
+document of the whole recording still has the first transcript there, a translation, and
+says so where each of those stretches begins, with the page that has the words as they
+were said.
+
+The summaries come from a model on this Mac through Ollama (`--model`, default
 `qwen3:8b`); the address is checked to be this machine, and `--no-summary` splits
-without them.
+without them. The model used to make agreements up: of the 104 names, jobs, agreements and
+next steps it had written here until 24 December 2026, at most 16 had a line in the
+transcript that could bear them. Now each has to come with the line it rests on. The line
+is looked for in the transcript and printed under it with its time, and what has no line
+is thrown away and counted at the foot of the index.
 
 ### Finding your own voice
 
@@ -371,8 +478,8 @@ written until you confirm:
 scriba whoami ~/Recordings --name "Your name"
 ```
 
-That enrolls every print of that voice at once, from different days and different
-rooms, which is what makes later matching hold up. A registry built from one recording
+That enrolls one print of that voice for each recording at once, from different days and
+different rooms, which is what makes later matching hold up. A registry built from one recording
 only ever proves that a file matches itself.
 
 The same scan answers the calibration question from earlier. Comparing two recordings
@@ -384,10 +491,10 @@ rather than assumed.
 ## Voice memos, without moving them
 
 The recordings are already on the machine. `scriba memos` watches the Voice Memos
-library and transcribes each new one as it appears:
+library and transcribes what is there and each new one as it appears:
 
 ```bash
-scriba memos                 # waits for new recordings
+scriba memos                 # does what is already there, then waits for new ones
 scriba memos --once          # does what is already there, then stops
 ```
 
@@ -500,31 +607,39 @@ run left in its folder, without loading a model.
 On first run, open Settings. The app needs the Python of the environment where you
 installed `scriba`, and both fields say whether what you typed is there. The second
 field, the package folder, only matters when you are running from a clone; a pip
-install can leave it alone. The pyannote token can be saved there too. Settings hands
-it to `/usr/bin/security` on its standard input, so it is the same Keychain item
-`scriba token` makes, the engine reads it without a dialog in the middle of a run, and
-the token is in no command line and no environment. It has to be `hf_` and then
-letters and digits, which is what Hugging Face issues; anything else is refused with a
-message instead of being stored as a different token.
+install can leave it alone.
 
 The queue is the list at the top of the sidebar. Its header counts what is
 waiting, says when one is running and how many did not finish; the button under
 the sidebar starts everything with an estimate of the time next to it, and the
 Transcribe button on one recording starts that one alone. While one runs, the same
 button on another puts it next, and the queue stops behind it: only Transcribe all
-carries on through the list. Language and the number of people belong to each
+carries on through the list. When nothing waits and some failed, the button under the
+sidebar tries those again together. Language and the number of people belong to each
 recording, with a shortcut to give the same settings to every one still waiting.
 A recording made in the app is queued with the language chosen on the welcome
 screen, beside the switch for live text; left on automatic, the live text listens for
 the language of the Mac and says that it is guessing. A file that is small, or held by
 a cloud service, is queued with a note and not refused: the engine opens it and says
 if it is empty.
-The list survives a quit: what was waiting is waiting again at the next launch.
+The list survives a quit: what was waiting is waiting again at the next launch, also
+when it is on a disk that is not connected yet, and the row says so.
+
+Do it again, on a finished recording, puts it back in the queue with the language and
+the number of people of last time, after saying what will change. A row taken out of the
+queue can be put back with Undo. Deleting a transcript leaves the recording where it is,
+or moves it to the Trash if that is the button pressed. Whatever a swipe on a row does is
+also in its context menu and in the Recording menu.
+
+A name typed in a field is kept until it is saved, whatever is opened meanwhile and after
+a quit. Save sends the names that were typed and no others; with nothing typed, it
+confirms the ones on screen. It works with the recording moved or its disk disconnected.
 
 A run can be stopped from the strip under the sidebar or from the Transcribe menu.
-Quitting the app stops the engine with it, and closes a recording in progress and
-puts it in the queue. A second Stop, or a quit, while a stop is still finishing waits
-for it, so the file is closed and queued before the app goes. Closing the window
+Quitting the app stops the engine with it, and so does a crash or a force quit; a save
+of names under way is finished first. Quitting also closes a recording in progress and
+puts it in the queue. The file is closed and queued first, and nothing is waited for
+before that, the live text included. Closing the window
 stops nothing: the queue, the run and the recorder belong to the app, and the next
 window shows them as they were. There is only ever one window, and the Dock icon or
 Window > Show Scriba brings it back. The keys are the ones a Mac application puts
@@ -554,10 +669,31 @@ until the last of them has run, and told once with the others, as Transcribe all
 
 If the microphone changes while you record (AirPods connect, a USB microphone is
 plugged in or out), Scriba carries on into the same file with the new input; a fraction
-of a second around the switch is lost. If it cannot restart the input, it stops the
+of a second around the switch is lost. The pane names the microphone in use and says
+when it became another one, because macOS makes the change by itself when somebody in
+the room puts their AirPods in. If no input is left, it says so and tries for a
+minute: plug the microphone back in and the recording goes on. After that it stops the
 recording, puts what it has in the queue as it would after Stop, and says why at the
 top of the window. Live text follows the new microphone if it can, and stops alone if
 it cannot.
+
+A recording checks the disk before it starts and every two seconds after. With less
+than two hours of room left it says how many minutes there are. If the disk fills up or
+is taken out, what was recorded is closed and queued at once, and the recording goes on
+in `~/Library/Application Support/Scriba/Recordings` as a second file, if there is room
+there. If there is nowhere to go on, it stops and says why. No recording is ever
+deleted, not even one of half a second: that one stays on disk and out of the list.
+
+While it records, Scriba says at the top of the window when nothing is coming from the
+microphone (and opens it again by itself), and when there has been only silence for a
+minute, or for ten seconds with nothing heard before. A notification says the same in
+fixed words, with the window closed too. If the Mac slept in the middle, the row of the
+recording says how much of the session is missing.
+
+If Scriba crashes or is killed while it records, the file can still be read: at most
+its last second is missing from the header. At the next launch Scriba offers the
+recordings it finds in its folder that are in no list, once. It adds them to the
+queue only if you say so, and starts nothing.
 
 ## Speed, and why it is what it is
 
@@ -750,17 +886,26 @@ scriba/
   lang.py       language detection over several samples
   asr.py        whisper, tuned for conversational speech
   diarize.py    pyannote called directly, on either major version
+  bundled.py    the model that separates the voices: where it is, and whether it is whole
+  models/       that model, with its authors and licence
   voices.py     the voice-print registry
+  relabel.py    whose voice each label is, after the voices are separated again
   naming.py     the "who is who" briefing: textual cues plus registry matches
   export.py     output formats, the readable document first
   pipeline.py   the orchestrator, cached per stage
   stage.py      runs a model stage in a child process and hands back its result
   awake.py      keeps the Mac from idle sleep while a run works
   conversations.py  one long recording split into its conversations, with summaries
+  claims.py     what the model says of a conversation, kept only with the line that says it
+  recipes.py    the ways scriba has decoded, and which one made a transcript
+  earlier.py    copies of what a second run writes over
   spatial.py    Apple's Audio Mix for recordings made with Spatial Audio
   watch.py      watched folder
 macapp/         the SwiftUI app
-tools/          stylecheck.py, make-demo.py, and the writing rules this repo is held to
+docs/           the page of the project, one file with no build
+tools/          stylecheck.py, make-demo.py, the two measures of what is left out,
+                site-data.py, which fills that page from real runs, and the writing
+                rules this repo is held to
 ```
 
 ## Notes
@@ -768,8 +913,8 @@ tools/          stylecheck.py, make-demo.py, and the writing rules this repo is 
 Comments in the code say why, not what. Where there is a magic number or a choice that
 reads oddly, the reason sits next to it, usually a bug already paid for.
 
-The tests live in `tests/` and run in about eight seconds, because none of them
-load a model:
+The tests live in `tests/` and run in a few minutes, because only one of them loads a
+model, the small one that separates the voices:
 
 ```bash
 pytest
@@ -808,3 +953,10 @@ still an afternoon's worth of code, so take it for what it is.
 Freeware: free to use, at home or at work, all rights reserved. Redistributing scriba,
 publishing a modified version or using its code elsewhere needs written permission. The
 terms are in [LICENSE](LICENSE).
+
+The models scriba loads are other people's and keep their own licences. One of them is
+narrower than scriba's: the model that gives each word its time, in Italian, Spanish,
+French, German and Vietnamese, is CC BY-NC 4.0, which is non-commercial use only.
+`scriba settings --set align=false` does without it, with coarser times.
+[NOTICE.md](NOTICE.md) has every model with its licence and its page, and says which ones
+could not be confirmed.

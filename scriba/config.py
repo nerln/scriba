@@ -78,14 +78,13 @@ def keychain_set(token: str, service: str = KEYCHAIN_SERVICE) -> None:
 def model_cache_problem() -> str | None:
     """Why the model cache cannot be used, or None if it can.
 
-    The cache is where every model this tool loads lives, and on a Mac with a
-    small disk it is often a link to an external drive. When that drive is not
+    The cache is where every model this tool downloads lives, and on a Mac with a
+    small disk it is often a link to an external one. When that one is not
     plugged in the link points at nothing, and the first model to load fails.
     How it fails depends on which library gets there first: faster-whisper says
-    "No such file or directory" about a folder nobody asked for, and pyannote
-    says to log in to Hugging Face, which is not the problem and sends a person
-    off to check a token that was fine all along. This runs before any of them
-    and says the one true thing.
+    "No such file or directory" about a folder nobody asked for, and pyannote,
+    while its model came from there, said to log in to Hugging Face, which was
+    not the problem. This runs before any of them and says the one true thing.
     """
     root = Path(os.environ.get("HF_HOME") or (HOME / ".cache" / "huggingface"))
     hub = Path(os.environ.get("HF_HUB_CACHE") or (root / "hub"))
@@ -99,7 +98,7 @@ def model_cache_problem() -> str | None:
     if real.startswith("/Volumes/"):
         volume = "/".join(real.split("/")[:3])
         return (f"The model cache is on {volume}, and that disk is not connected. "
-                "Every model scriba loads lives there, so nothing can run until it "
+                "The models that write the words live there, so nothing can run until it "
                 "is: plug it in and try again. If the models should live on this "
                 "Mac instead, set HF_HOME to a folder here and they will be "
                 "downloaded once, about 6 GB.")
@@ -109,7 +108,10 @@ def model_cache_problem() -> str | None:
 
 
 def hf_token() -> str | None:
-    """The pyannote token. Never hardcoded: Keychain first, then environment variables."""
+    """The Hugging Face token, for a diarization model other than the one scriba comes with.
+
+    Never hardcoded: Keychain first, then environment variables.
+    """
     return (
         keychain_get()
         or os.environ.get("HF_TOKEN")
@@ -160,6 +162,11 @@ class Settings:
     # fingerprint, so a build that has it does not redo every recording; "on" and
     # "off" are in it, so the two can be compared without `--force asr`.
     asr_flash: str = "auto"
+    # Whether whisper writes the times of each phrase while it decodes. On is what
+    # keeps it from leaving sentences out (see asr.build_asr_options); off is what
+    # scriba did until 24 December 2026, prompt included, kept so the two can be
+    # measured against each other (tools/speech-coverage.py, tools/known-conversation.py).
+    asr_timestamps: bool = True
     model: str = "large-v3"
     # "auto" and not "it": a language pinned by default is the most expensive defect
     # this pipeline can have. Whisper does not fail on the wrong language, it
@@ -175,10 +182,20 @@ class Settings:
     temperature_fallback: bool = True
     condition_on_previous_text: bool = False
     no_speech_threshold: float = 0.6
-    compression_ratio_threshold: float = 2.4
+    compression_ratio_threshold: float | None = 2.4
     log_prob_threshold: float = -1.0
-    vad_onset: float = 0.500
-    vad_offset: float = 0.363
+    # How sure the detector has to be that somebody is speaking before whisper gets to
+    # hear it, and how unsure before it stops. What it turns away is never transcribed
+    # and nothing says so. Until 25 December 2026 these were whisperX's 0.500 and 0.363,
+    # which left out people across the table.
+    #
+    # Measured against what scriba did before, together with asr_timestamps. On 996 known
+    # Spanish words with 513 s of real noise between them, missing words went from 31 to 5
+    # and added ones from 3 to 5; asr_timestamps alone left 8 missing and added 5. On three
+    # recordings never used for tuning, speech with no words over it went from 16.9% to
+    # 11.3%, and none came out worse.
+    vad_onset: float = 0.25
+    vad_offset: float = 0.15
     initial_prompt: str | None = None
     hotwords: list[str] = field(default_factory=list)
 
@@ -289,6 +306,15 @@ class Settings:
             problems.append(f"backend={self.backend!r}: expected whisperx or apple")
         if self.asr_device not in ("auto", "cpu", "mps"):
             problems.append(f"asr_device={self.asr_device!r}: expected auto, cpu or mps")
+        if not isinstance(self.asr_timestamps, bool):
+            problems.append(f"asr_timestamps={self.asr_timestamps!r}: expected true or false")
+        # Read in the middle of the decoding since `asr.is_loop`: text in its place would
+        # come out as a TypeError after the model is loaded and the first batch is done.
+        if self.compression_ratio_threshold is not None and (
+                not numeric("compression_ratio_threshold") or self.compression_ratio_threshold < 1.5):
+            problems.append(f"compression_ratio_threshold={self.compression_ratio_threshold!r}: "
+                            "expected 1.5 or more (ordinary speech reaches 1.9), or null "
+                            "to never decode twice")
         if self.asr_flash not in ("auto", "on", "off"):
             problems.append(f"asr_flash={self.asr_flash!r}: expected auto, on or off")
         if self.diarize_device not in ("auto", "cpu", "mps"):
@@ -309,7 +335,16 @@ class Settings:
     @classmethod
     def load(cls) -> "Settings":
         if SETTINGS_PATH.exists():
-            raw = json.loads(SETTINGS_PATH.read_text())
+            try:
+                raw = json.loads(SETTINGS_PATH.read_text())
+                if not isinstance(raw, dict):
+                    raise ValueError("it does not hold settings")
+            except ValueError as exc:
+                # "Expecting value: line 1 column 1 (char 0)" was all anybody was told.
+                raise ValueError(
+                    f"The settings file {SETTINGS_PATH} is damaged and cannot be read "
+                    f"({exc}). Move it somewhere else and try again: scriba then uses its "
+                    "default settings.") from exc
             known = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
             # The main output format was once named after the tool it was written
             # for. Renaming it would turn every stored settings file into a hard
@@ -332,7 +367,7 @@ class Settings:
 def ensure_dirs() -> None:
     for d in (DATA_DIR, VOICES_DIR, JOBS_DIR):
         d.mkdir(parents=True, exist_ok=True)
-    # Only when it is ours. An HF_HOME somebody else set may point at a drive
+    # Only when it is ours. An HF_HOME somebody else set may point at a disk
     # that is not here, and making a folder in its place would hide that.
     if MODELS_DIR == DATA_DIR / "models":
         MODELS_DIR.mkdir(parents=True, exist_ok=True)

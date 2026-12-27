@@ -28,16 +28,19 @@ final class LiveTranscriber: LiveTranscribing, @unchecked Sendable {
     var onFinal: ((String) -> Void)?
     /// The current hypothesis, which it will revise, usually within a second.
     var onGuess: ((String) -> Void)?
+    /// The speech model gave up half way.
+    var onFailure: ((Error) -> Void)?
 
     private let transcriber: SpeechTranscriber
     private let analyzer: SpeechAnalyzer
     /// Replaced when the microphone changes, while `feed` may be running on the
-    /// audio thread, hence the lock around the one reference.
+    /// audio thread: that is what the lock around the one reference is for.
     private let converter: OSAllocatedUnfairLock<AVAudioConverter>
     private let analyzerFormat: AVAudioFormat
     private let continuation: AsyncStream<AnalyzerInput>.Continuation
     private var collector: Task<Void, Never>?
-    private var finished = false
+    /// Read on the audio thread for every buffer, set wherever it ends.
+    private let finished = OSAllocatedUnfairLock(initialState: false)
 
     /// Throws rather than degrading quietly: a recording that silently has no
     /// live text looks identical to a microphone that is not working.
@@ -98,15 +101,34 @@ final class LiveTranscriber: LiveTranscribing, @unchecked Sendable {
                 }
             } catch {
                 // The stream ends when the analyzer is finished, which is the
-                // normal way out of this loop and not worth reporting.
+                // normal way out of this loop and not worth reporting. Before that
+                // it is the model giving up: the pane kept its last words with
+                // nothing to say so, and every buffer after that was put in line
+                // for a reader that had gone.
+                if self.end() { self.onFailure?(error) }
             }
         }
     }
 
+    /// Take nothing more. True the first time.
+    private func end() -> Bool {
+        let first = finished.withLock { done -> Bool in
+            defer { done = true }
+            return !done
+        }
+        if first { continuation.finish() }
+        return first
+    }
+
     /// Called from the audio thread. Converts and hands over, nothing else.
     func feed(_ buffer: AVAudioPCMBuffer) {
-        guard !finished else { return }
+        guard !finished.withLock({ $0 }) else { return }
         let converter = self.converter.withLockUnchecked { $0 }
+        // A buffer from the microphone before this one can still be on its way when
+        // the converter changes, and a converter given another format does not
+        // raise: it takes the app down with the recording open.
+        guard buffer.format.sampleRate == converter.inputFormat.sampleRate,
+              buffer.format.channelCount == converter.inputFormat.channelCount else { return }
         guard let converted = Recorder.convert(buffer, with: converter, to: analyzerFormat)
         else { return }
         continuation.yield(AnalyzerInput(buffer: converted))
@@ -126,9 +148,7 @@ final class LiveTranscriber: LiveTranscribing, @unchecked Sendable {
     }
 
     func finish() async {
-        guard !finished else { return }
-        finished = true
-        continuation.finish()
+        guard end() else { return }
         try? await analyzer.finalizeAndFinishThroughEndOfInput()
         collector?.cancel()
         collector = nil

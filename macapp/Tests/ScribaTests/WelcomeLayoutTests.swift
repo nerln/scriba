@@ -24,10 +24,15 @@ struct WelcomeLayoutTests {
 
     /// Welcome drawn at `width`, off screen.
     static func draw(width: CGFloat, height: CGFloat = 700, language: String = "auto") -> CGImage? {
+        draw(Welcome(processed: 3, language: .constant(language), languages: languages, onRecord: {}),
+             width: width, height: height)
+    }
+
+    /// Any view, drawn off screen.
+    static func draw<V: View>(_ view: V, width: CGFloat, height: CGFloat) -> CGImage? {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
-        let host = NSHostingView(rootView: Welcome(processed: 3, language: .constant(language),
-                                                   languages: languages, onRecord: {}))
+        let host = NSHostingView(rootView: view)
         let frame = NSRect(x: -20000, y: -20000, width: width, height: height)
         let window = OffscreenWindow(contentRect: frame, styleMask: [.titled, .resizable],
                                      backing: .buffered, defer: false)
@@ -44,8 +49,9 @@ struct WelcomeLayoutTests {
         return rep.cgImage
     }
 
-    /// The lines of text that can be read in the picture.
-    static func read(_ image: CGImage) throws -> [String] {
+    /// The lines of text that can be read in the picture. Away from the main thread:
+    /// reading takes seconds, and every other test that needs that thread waited.
+    nonisolated static func read(_ image: CGImage) async throws -> [String] {
         // The drawing has no background of its own: on white, as it is on screen.
         guard let context = CGContext(data: nil, width: image.width, height: image.height,
                                       bitsPerComponent: 8, bytesPerRow: 0,
@@ -64,10 +70,10 @@ struct WelcomeLayoutTests {
     }
 
     @Test("the Language picker shows its whole name at every width the pane can have, side by side or stacked")
-    func pickerKeepsItsWidth() throws {
+    func pickerKeepsItsWidth() async throws {
         for width in [300.0, 360, 440, 520, 600, 900] {
             let image = try #require(Self.draw(width: width), "no picture at \(width)")
-            let lines = try Self.read(image).joined(separator: "\n")
+            let lines = try await Self.read(image).joined(separator: "\n")
             #expect(lines.contains("Detect automatically"), "squeezed at \(width): \(lines)")
             #expect(lines.contains("Language"), "label lost at \(width)")
             // And the checkbox keeps its words, in one piece or wrapped, not cut to the box alone.
@@ -76,8 +82,9 @@ struct WelcomeLayoutTests {
     }
 
     @Test("a language that was picked is the one the picker shows")
-    func showsTheChosenLanguage() throws {
+    func showsTheChosenLanguage() async throws {
         let image = try #require(Self.draw(width: 520, language: "es"))
-        #expect(try Self.read(image).joined(separator: "\n").contains("Spanish"))
+        let lines = try await Self.read(image).joined(separator: "\n")
+        #expect(lines.contains("Spanish"))
     }
 }

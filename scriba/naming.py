@@ -17,24 +17,32 @@ the source document says plainly that nobody identified it.
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, field
+
+from .voices import name_key
+
+# A letter, then the rest of the word. Not [A-Z], which has no accented capital: "me
+# llamo Óscar" gave no cue. That the first one is a capital is checked afterwards.
+_NAME = r"[^\W\d_][\w'-]+"
 
 # The phrasings people use to name someone out loud. Deliberately broad: they are here
 # to surface *candidates to read*, not to decide anything.
 CUE_PATTERNS = {
     "it": [
-        r"\b(?:mi chiamo|sono io,? |sono)\s+([A-Z][\wàèéìòù'-]+)",
-        r"\b(?:ciao|buongiorno|buonasera|salve|grazie|senti|scusa|allora)[,]?\s+([A-Z][\wàèéìòù'-]+)",
-        r"\b(?:dice|dico a|chiedi a|secondo)\s+([A-Z][\wàèéìòù'-]+)",
+        rf"\b(?:mi chiamo|sono io,? |sono)\s+({_NAME})",
+        rf"\b(?:ciao|buongiorno|buonasera|salve|grazie|senti|scusa|allora)[,]?\s+({_NAME})",
+        rf"\b(?:dice|dico a|chiedi a|secondo)\s+({_NAME})",
     ],
     "es": [
-        r"\b(?:me llamo|soy)\s+([A-Z][\wáéíóúñ'-]+)",
-        r"\b(?:hola|buenos días|buenas tardes|gracias|oye|perdona|mira|vale)[,]?\s+([A-Z][\wáéíóúñ'-]+)",
-        r"\b(?:dice|dile a|pregúntale a|según)\s+([A-Z][\wáéíóúñ'-]+)",
+        rf"\b(?:me llamo|soy)\s+({_NAME})",
+        rf"\b(?:hola|buenos días|buenas tardes|gracias|oye|perdona|mira|vale)[,]?\s+({_NAME})",
+        rf"\b(?:dice|dile a|pregúntale a|según)\s+({_NAME})",
     ],
     "en": [
-        r"\b(?:my name is|i'm|i am|this is)\s+([A-Z][\w'-]+)",
-        r"\b(?:hi|hello|hey|thanks|thank you|sorry)[,]?\s+([A-Z][\w'-]+)",
+        rf"\b(?:my name is|i'm|i am|this is)\s+({_NAME})",
+        rf"\b(?:hi|hello|hey|thanks|thank you|sorry)[,]?\s+({_NAME})",
     ],
 }
 
@@ -70,7 +78,8 @@ def extract_cues(turns: list[dict], language: str) -> dict[str, list[str]]:
     patterns = CUE_PATTERNS.get(language, CUE_PATTERNS["en"])
     out: dict[str, list[str]] = {}
     for t in turns:
-        text = t.get("text", "")
+        # Composed, so that an accent written as a mark of its own is part of its letter.
+        text = unicodedata.normalize("NFC", t.get("text", ""))
         for pat in patterns:
             for m in re.finditer(pat, text, flags=re.IGNORECASE):
                 candidate = m.group(1)
@@ -151,6 +160,12 @@ def dossier(profiles: list[SpeakerProfile], *, language: str, title: str) -> str
         if p.registry_name:
             lines.append(f"- **Voice registry**: matches **{p.registry_name}** "
                          f"(similarity {p.registry_score:.3f})")
+        elif p.registry_candidate and p.registry_note \
+                and not p.registry_note.startswith("could be"):
+            # Not a matter of a low score: two people too close, a name refused, a name
+            # given before the voices were separated again. The reason is the information.
+            lines.append(f"- **Voice registry**: maybe **{p.registry_candidate}** "
+                         f"({p.registry_note})")
         elif p.registry_candidate:
             lines.append(f"- **Voice registry**: resembles **{p.registry_candidate}** "
                          f"({p.registry_score:.3f}). That score is too low to decide by "
@@ -176,11 +191,50 @@ def dossier(profiles: list[SpeakerProfile], *, language: str, title: str) -> str
     return "\n".join(lines)
 
 
+def one_name_twice(matches: dict[str, dict], typed: dict[str, str],
+                   alike: Callable[[str, str], bool]) -> list[str]:
+    """The registry gave one name to two voices of a recording: decide, and say it.
+
+    Changes `matches` and returns a sentence for each voice concerned. The registry
+    compares each voice with the people and never with the other voices, so two sisters
+    could both come out as Ada and the document did not say that anything was odd.
+
+    The voice that is surest keeps the name; one a person has named is surer than any.
+    Another keeps it too when it sounds like that one (`alike`), because then it is
+    probably one person the diarizer has cut in two. Otherwise it becomes a question.
+    """
+    by_name: dict[str, list[str]] = {}
+    for label, m in matches.items():
+        if label not in typed and m.get("name"):
+            by_name.setdefault(name_key(m["name"]), []).append(label)
+    said: list[str] = []
+    for key, labels in by_name.items():
+        sure = [label for label, name in typed.items() if name_key(name) == key]
+        labels.sort(key=lambda label: -float(matches[label].get("score", 0.0)))
+        if not sure:
+            sure, labels = labels[:1], labels[1:]
+        for label in labels:
+            m, first = matches[label], sure[0]
+            if any(alike(label, other) for other in sure):
+                m["reason"] = f"{first} is {m['name']} too, and the two sound alike"
+                said.append(f"{first} and {label} are both {m['name']}. They sound alike, so "
+                            "this is probably one person separated in two. Check it")
+                continue
+            name = m["name"]
+            m.update(name=None, candidate=name, reason=(
+                f"it resembles {name}, but {first} is {name} in this recording and the two do "
+                "not sound alike, so confirm it yourself"))
+            said.append(f"{label} resembles {name} as well, but {first} is {name} here and the "
+                        "two do not sound alike. It is left without a name")
+    return said
+
+
 def apply_names(mapping: dict[str, str], profiles: list[SpeakerProfile]) -> dict[str, str]:
-    """Merges the manually decided names with the ones already certain from the voice registry."""
-    names: dict[str, str] = {}
-    for p in profiles:
-        if p.registry_name:
-            names[p.label] = p.registry_name
-    names.update({k: v for k, v in mapping.items() if v})
-    return names
+    """Merges the manually decided names with the ones already certain from the voice registry.
+
+    An empty name is a decision too: it is how a person says that the registry is wrong
+    about a voice whose real name they may not know.
+    """
+    names = {p.label: p.registry_name for p in profiles if p.registry_name}
+    names.update({label: name for label, name in mapping.items() if name is not None})
+    return {label: name for label, name in names.items() if name}

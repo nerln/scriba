@@ -95,6 +95,35 @@ def test_each_conversation_gets_only_its_own_turns():
     assert [t["text"] for t in out[1].turns] == ["second", "Lucía"]
 
 
+def test_an_opening_greeting_does_not_cut_a_speech_where_the_speaker_breathes():
+    # One turn from the hello to the thanks, over a pause of seven seconds.
+    dia = [turn(0, 30, "B"), turn(37, 70, "B")]
+    words = [said(0, 68, "B", "Hola a todos, soy Tom. Hoy hablamos de barcos. Hasta luego.")]
+    assert len(conv.split(dia, words, "A")) == 1
+
+
+def test_somebody_walking_past_does_not_end_a_silence():
+    # Two stands, 70 seconds apart, and half a second of a passer-by between them. The
+    # owner's opening question belongs to the second one.
+    dia = [turn(0, 40, "A"), turn(40, 80, "B"), turn(100, 100.5, "X"),
+           turn(150, 180, "A"), turn(190, 220, "C")]
+    out = conv.split(dia, [], "A", long_gap=60)
+    assert [(c.start, c.end, c.guests) for c in out] == [(0, 80, ["B"]), (150, 220, ["C"])]
+
+
+def test_the_same_two_people_may_go_quiet_while_one_tries_something():
+    dia = [turn(0, 20, "A"), turn(20, 40, "B"), turn(60, 61, "B"), turn(80, 81, "A"),
+           turn(110, 140, "B")]
+    assert len(conv.split(dia, [], "A", long_gap=60)) == 1
+
+
+def test_a_turn_that_runs_past_the_pause_is_in_the_conversation_that_has_most_of_it():
+    dia = [turn(0, 40, "A"), turn(40, 80, "B"), turn(200, 240, "A"), turn(240, 280, "C")]
+    words = [said(40, 100, "B", "Rafiq"), said(185, 240, "A", "second")]
+    out = conv.split(dia, words, "A")
+    assert [[t["text"] for t in c.turns] for c in out] == [["Rafiq"], ["second"]]
+
+
 # --------------------------------------------------------------------- the right language
 
 @pytest.fixture
@@ -112,15 +141,16 @@ def test_a_conversation_in_another_language_is_found(wav, tmp_path):
 
     def detect(clip, n_samples):
         seen.append((Path(clip).name, n_samples))
-        lang = "es" if Path(clip).name == "02.wav" else "en"
+        lang = "es" if Path(clip).name == "100000-160000.wav" else "en"
         return SimpleNamespace(language=lang, agreement=1.0)
 
     wrong = conv.check_languages(convs, wav, "en", tmp_path / "work", detect=detect)
     assert [c.index for c in wrong] == [2]
     assert convs[1].language == "es" and convs[0].language == "en"
     # The third is too short to read, so its audio is never even cut.
-    assert [name for name, _ in seen] == ["01.wav", "02.wav"]
-    assert sf.info(str(tmp_path / "work" / "02.wav")).duration == pytest.approx(60, abs=0.01)
+    assert [name for name, _ in seen] == ["0-60000.wav", "100000-160000.wav"]
+    assert sf.info(str(tmp_path / "work" / "100000-160000.wav")).duration \
+        == pytest.approx(60, abs=0.01)
 
 
 def test_an_unclear_vote_keeps_the_file_language(wav, tmp_path):
@@ -158,6 +188,28 @@ def test_a_conversation_transcribed_again_lands_on_the_recording_clock(tmp_path)
     assert len(calls) == 1
 
 
+def test_a_conversation_is_never_given_the_words_of_another(tmp_path):
+    """Its number is a place in a list made from the words. One recovered goodbye moves it."""
+    def run_stage(items):
+        for item in items:
+            Path(item["out"]).write_text(json.dumps({"segments": [
+                {"start": 0.0, "end": 2.0, "text": said_there[0]}], "language": "en"}))
+
+    def go(c, **more):
+        conv.retranscribe([c], tmp_path, dia=None, run_stage=run_stage,
+                          assign=lambda segs, dia, word_level: segs,
+                          to_turns=lambda segs: segs, **more)
+        return c.turns[0]["text"]
+
+    said_there = ["the words of the third guest"]
+    assert go(conv.Conversation(2, 336, 400, language="en"), heard_with="a") == said_there[0]
+    said_there[0] = "the words of the second guest"
+    assert go(conv.Conversation(2, 131, 300, language="en"), heard_with="a") == said_there[0]
+    # And the same stretch heard with other settings is heard again.
+    said_there[0] = "more of the words of the second guest"
+    assert go(conv.Conversation(2, 131, 300, language="en"), heard_with="b") == said_there[0]
+
+
 # --------------------------------------------------------------------- what came of it
 
 def test_summaries_are_only_asked_of_this_mac():
@@ -171,18 +223,33 @@ def test_a_summary_is_read_from_the_local_model():
     def send(url, body, timeout):
         sent["url"], sent["body"] = url, json.loads(body)
         return json.dumps({"message": {"content": json.dumps({
-            "people": [{"name": "Rafiq", "company": "Lake Boats", "role": "CTO"}, "junk"],
-            "summary": "They talked about boats.",
-            "agreements": ["Connect on LinkedIn", " "],
-            "next_step": "Write to Rafiq on Monday."})}}).encode()
+            "people": [], "summary": "They talked about boats.", "agreements": [],
+            "next_step": None})}}).encode()
 
-    out = conv.summarize("Ada: hi\nVoice 2: hi", owner="Ada", model="qwen3:8b", send=send)
+    out = conv.summarize("[00:01] Ada: hi\n[00:02] P2: hi", owner="Ada", model="qwen3:8b",
+                         cast="Ada made the recording, P2", send=send)
     assert sent["url"] == "http://127.0.0.1:11434/api/chat"
     assert sent["body"]["format"] == "json" and sent["body"]["stream"] is False
-    assert "Italian" in sent["body"]["messages"][0]["content"]
-    assert out["people"] == [{"name": "Rafiq", "company": "Lake Boats", "role": "CTO"}]
-    assert out["agreements"] == ["Connect on LinkedIn"]
-    assert out["next_step"] == "Write to Rafiq on Monday."
+    asked = sent["body"]["messages"][0]["content"]
+    assert "Italian" in asked and "[00:02] P2: hi" in asked and "Ada made the recording" in asked
+    assert out["summary"] == "They talked about boats."
+    # Left to itself Ollama gives the question and the answer 4096 tokens between them.
+    assert sent["body"]["options"]["num_ctx"] >= 8192
+
+
+def test_the_question_gives_no_agreement_to_copy():
+    # Five examples in it came back as the agreements of most conversations of a fair.
+    for word in ("linkedin", "email", "meeting", "introduction to", "an offer"):
+        assert word not in conv.PROMPT.casefold()
+
+
+@pytest.mark.parametrize("content", ["{\"people\": [", "[]", "\"nothing\"", ""])
+def test_an_answer_that_is_no_answer_is_an_error(content):
+    def send(url, body, timeout):
+        return json.dumps({"message": {"content": content}}).encode()
+
+    with pytest.raises(ValueError):
+        conv.summarize("x", owner="Ada", model="m", send=send)
 
 
 def test_a_long_conversation_keeps_its_start_and_its_end():
@@ -198,25 +265,67 @@ def test_a_long_conversation_keeps_its_start_and_its_end():
 
 # --------------------------------------------------------------------- what is written
 
-def test_the_index_lists_conversations_and_says_how_many_it_left_out(tmp_path):
+def resting(what, line, by, voice, at, **more):
+    return {"what": what, "quote": line, "line": line, "by": by, "voice": voice, "at": at,
+            "sure": True, **more}
+
+
+def checked(**fields):
+    return {"summary": "", "people": [], "agreements": [], "mentioned": [], "next_step": None,
+            "unverified": [], "proposed": 0, "dropped": {}, **fields}
+
+
+def test_the_index_lists_conversations_and_says_what_it_left_out(tmp_path):
+    asks = resting("mandare i piani", "Mándame los planos.", "SPEAKER_00", "SPEAKER_01", 70)
     a = conv.Conversation(1, 0, 120, guests=["SPEAKER_01"], language="es",
                           turns=[said(5, 10, "SPEAKER_01", "Hola, soy Lucía.")],
-                          summary={"people": [{"name": "Lucía", "company": "Naranja",
-                                               "role": ""}],
-                                   "summary": "Robots | piers.", "agreements": ["LinkedIn"],
-                                   "next_step": "Send the paper."})
+                          summary=checked(
+                              people=[{"name": "Lucía", "company": "Naranja", "role": "",
+                                       "voice": "SPEAKER_01", "said": [resting(
+                                           "", "Hola, soy Lucía de Naranja.", None,
+                                           "SPEAKER_01", 5, sure=False)]}],
+                              summary="Robots | piers.", agreements=[asks], next_step=asks,
+                              proposed=6, dropped={"quotation not in this conversation": 3}))
     b = conv.Conversation(2, 200, 210, guests=[])
-    files = conv.write([a, b], tmp_path, title="Fair.m4a", recorded="2026-10-22T16:00:00",
-                       names={}, language="it")
+    c = conv.Conversation(3, 300, 400, guests=["SPEAKER_02"], turns=[
+        said(300, 390, None, "What? What? What?"), said(390, 400, None, ". . .")])
+    d = conv.Conversation(4, 500, 600, guests=["SPEAKER_02"], language="en",
+                          turns=[said(500, 600, "SPEAKER_02", "Nothing to see here.")],
+                          summary=checked(summary="Niente."))
+    convs = [a, b, c, d]
+    conv.number(convs)
+    files = conv.write(convs, tmp_path, title="Fair.m4a", recorded="2026-10-22T16:00:00",
+                       names={"SPEAKER_00": "Ada"}, language="it")
     index = (tmp_path / "index.md").read_text()
     assert "| [1](01.md) | 16:00 | 02:00 | es | Lucía (Naranja) | Robots / piers. " \
-           "| Send the paper. |" in index
-    assert "1 tratti senza nessun interlocutore" in index
+           "| mandare i piani (01:10) |" in index
+    # The second page is number 2, and nothing to do is written as an answer.
+    assert "| [2](02.md) | 16:08 | 01:40 | en | non detto | Niente. | nessuno |" in index
+    assert "1 tratti senza nessun interlocutore o troppo brevi, non elencati: 16:03." in index
+    assert "1 tratti in cui non si è capita una parola, non elencati: 16:05." in index
+    assert "3 voci proposte dal modello e tolte" in index
+    assert [f.name for f in files] == ["index.md", "01.md", "02.md", "conversations.json"]
     one = (tmp_path / "01.md").read_text()
-    assert "Hola, soy Lucía." in one and "## Accordi" in one
-    assert [f.name for f in files] == ["index.md", "01.md", "conversations.json"]
+    assert "- **Ada**: mandare i piani\n  > Mándame los planos. (Voce 2, 01:10)" in one
+    assert "> Hola, soy Lucía de Naranja. (Voce 2 (attribuzione incerta), 00:05)" in one
+    two = (tmp_path / "02.md").read_text()
+    assert "Nessuno: in questa conversazione nessuno si impegna" in two
+    assert "Se ne è parlato" not in two
     data = json.loads((tmp_path / "conversations.json").read_text())
-    assert [d["index"] for d in data] == [1, 2]
+    assert [(x["index"], x["listed"]) for x in data] == [(1, True), (0, False), (0, False),
+                                                         (2, True)]
+
+
+def test_a_page_says_when_nothing_was_asked_and_when_the_model_failed(tmp_path):
+    turns = [said(0, 60, "SPEAKER_01", "Hola, soy Lucía.")]
+    convs = [conv.Conversation(0, 0, 60, guests=["SPEAKER_01"], turns=turns),
+             conv.Conversation(0, 100, 160, guests=["SPEAKER_01"], turns=turns,
+                               summary={"summary": "", "error": "connection refused"})]
+    conv.number(convs)
+    conv.write(convs, tmp_path, title="t", recorded=None, names={}, language="en")
+    assert "## Agreed" not in (tmp_path / "01.md").read_text()
+    assert "The summary failed" in (tmp_path / "02.md").read_text()
+    assert (tmp_path / "index.md").read_text().count("| none |") == 0
 
 
 def test_the_whole_command_runs_on_a_cached_job(tmp_path, monkeypatch):
@@ -234,10 +343,12 @@ def test_the_whole_command_runs_on_a_cached_job(tmp_path, monkeypatch):
         state={"language": "en", "source": "/x/Fair.m4a", "names": {"SPEAKER_00": "Ada"}},
         s=None, report=lambda m: None,
         _refuse_if_running=lambda: held.append("checked"),
-        _claim=lambda: held.append("claimed"), _release=lambda: held.append("released"),
-        _release_on_sigterm=lambda: (lambda: held.append("restored")))
+        _claim=lambda: held.append("claimed"), _names_as_saved=lambda: None,
+        _release=lambda: held.append("released"),
+        _release_on_sigterm=lambda: (lambda: held.append("restored")),
+        lines_again=lambda: held.append("lines"), rewrite=lambda: held.append("document"))
     written = conv.run(job, keep_language=True, summaries=False)
-    assert held == ["checked", "claimed", "released", "restored"]
+    assert held == ["checked", "claimed", "lines", "document", "released", "restored"]
     names = [p.name for p in written]
     assert names == ["index.md", "01.md", "02.md", "conversations.json"]
     assert "Rafiq here." in (job_dir / "output" / "conversations" / "01.md").read_text()
@@ -276,18 +387,6 @@ def test_a_language_nobody_spoke_there_is_not_believed(wav, tmp_path):
     assert wrong == [] and convs[0].language == "es"
 
 
-def test_the_people_column_holds_people():
-    people = [{"name": "Ada", "company": "", "role": "PhD"},
-              {"name": "Rafiq", "company": "Lake Boats", "role": "CTO"},
-              {"name": "", "company": "", "role": ""},
-              {"name": "Voz 2", "company": "", "role": "Nosotros lo que hacemos, bueno, hacemos "
-                                                     "simulaciones del mundo físico y mecánica"},
-              "junk"]
-    assert conv.clean_people(people, "Ada") == [
-        {"name": "Rafiq", "company": "Lake Boats", "role": "CTO"},
-        {"name": "Voz 2", "company": "", "role": ""}]
-
-
 def test_a_conversation_with_almost_nothing_transcribed_is_not_summarized(tmp_path, monkeypatch):
     # Given a minute of noise, the model once invented two people and their companies.
     job_dir = tmp_path / "job"
@@ -298,8 +397,10 @@ def test_a_conversation_with_almost_nothing_transcribed_is_not_summarized(tmp_pa
     job = SimpleNamespace(
         dir=job_dir, wav=job_dir / "a.wav", source=Path("Fair.m4a"),
         state={"language": "es", "names": {}}, s=None, report=lambda m: None,
-        _refuse_if_running=lambda: None, _claim=lambda: None, _release=lambda: None,
-        _release_on_sigterm=lambda: (lambda: None))
+        _refuse_if_running=lambda: None, _claim=lambda: None, _names_as_saved=lambda: None,
+        _release=lambda: None,
+        _release_on_sigterm=lambda: (lambda: None),
+        lines_again=lambda: None, rewrite=lambda: None)
 
     def never(*a, **k):
         raise AssertionError("the model must not be asked")
@@ -309,15 +410,3 @@ def test_a_conversation_with_almost_nothing_transcribed_is_not_summarized(tmp_pa
     conv.run(job, keep_language=True, summaries=True)
     index = (job_dir / "output" / "conversations" / "index.md").read_text()
     assert "Troppo poco testo trascritto" in index
-
-
-def test_names_the_transcript_never_said_are_dropped_or_marked():
-    transcript = "Voz 2: Trabajo en la ORVA, la Oficina Regional de Vías Acuáticas."
-    summary = {"people": [{"name": "Laura", "company": "TechNova", "role": "PM"},
-                          {"name": "Voce 2", "company": "ORVA", "role": ""}],
-               "summary": "Hanno parlato con l'ORVA e con la KTL di Ferrybox.io e delle API.",
-               "agreements": [], "next_step": ""}
-    out = conv.ground(summary, transcript)
-    assert out["people"] == [{"name": "", "company": "", "role": "PM"},
-                             {"name": "Voce 2", "company": "ORVA", "role": ""}]
-    assert out["unverified"] == ["KTL", "Ferrybox.io"]

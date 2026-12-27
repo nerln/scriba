@@ -1,7 +1,7 @@
 """Tests for the sentence that replaces "please log in to Hugging Face".
 
 Every model scriba loads lives in one cache, and on a Mac with a small disk
-that cache is a link to an external drive. Unplug the drive and the link points
+that cache is a link to an external one. Unplug it and the link points
 at nothing. What a person then sees depends on which library reaches the cache
 first: faster-whisper complains about a folder nobody asked for, pyannote asks
 for a login. Neither is the problem, and the second sends somebody to check a
@@ -61,7 +61,7 @@ def test_an_explicit_hub_cache_that_exists_wins(tmp_path, monkeypatch):
     assert config.model_cache_problem() is None
 
 
-def test_a_rejected_token_is_named_as_rejected_not_as_a_login():
+def test_a_rejected_token_is_named_as_rejected_not_as_a_login(a_model_behind_a_token):
     """pyannote says "Please log in" to a revoked token.
 
     The person has a token in the Keychain and reads that as scriba having lost
@@ -81,3 +81,20 @@ def test_a_rejected_token_is_named_as_rejected_not_as_a_login():
 
     why = diarize._explain_download_failure(Exception("401"), None)
     assert "No Hugging Face token" in why
+
+
+def test_a_model_that_is_on_this_mac_never_blames_a_token():
+    from scriba import diarize
+    why = diarize._explain_download_failure(ValueError("no such layer\n  at line 3"), None)
+    assert why == "Could not load the model that separates the voices: no such layer"
+
+
+def test_only_a_refusal_is_called_one():
+    """The words come out without the voices for a refused token, and for nothing else: a
+    commit in an address is full of digits, and a disk that is full is not a token."""
+    from scriba import diarize
+    for said in ("401 Client Error. Invalid user token.", "403 Client Error: Forbidden",
+                 "Cannot access gated repo (HTTP 403)"):
+        assert diarize._refused(Exception(said))
+    for said in ("no such file: models/84f40125b0287da0", "No space left on device"):
+        assert not diarize._refused(Exception(said))

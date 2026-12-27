@@ -9,17 +9,26 @@ seconds.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import functools
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Iterator
 
-from .config import JOBS_DIR
+from . import earlier
+from .config import JOBS_DIR, write_atomic
 
 # The note a run in progress leaves in its job folder (pipeline.py, Job._claim).
 RUNNING_NOTE = "running.json"
+
+# What another process may change in a job's state while a run is going on.
+_FROM_OUTSIDE = ("archived",)
 
 
 @dataclass
@@ -34,6 +43,8 @@ class JobRow:
     names: dict[str, str] = field(default_factory=dict)
     size_mb: float = 0.0
     audio_mb: float = 0.0
+    # Copies kept from before a run wrote over them (earlier.py).
+    earlier_mb: float = 0.0
     has_output: bool = False
     archived: bool = False
     # Where the recording sat, relative to the folder it was added from. Add a
@@ -43,6 +54,68 @@ class JobRow:
     # Why the last run stopped, in the engine's words, or empty. Cleared by a
     # run that finishes.
     failed: str = ""
+    # Transcribed for want of a token, so the document has the words and nobody in it.
+    voices_missing: bool = False
+    # A run is on it this minute. Said apart from `state`, because a recording that has
+    # a document stays "done", and readable, while it is being done again.
+    running: bool = False
+    # What somebody picked by hand for this recording, for the app to put back on its
+    # row: a language, and how many people. Empty and 0 when it was left automatic, and
+    # 0 for a range, which only a terminal can give and one number cannot say.
+    chosen_language: str = ""
+    chosen_speakers: int = 0
+    # Where `recorded` comes from (audio.recorded_at). An exported memo carries the day it
+    # was exported, and a list that gives it as the day of the conversation is wrong.
+    recorded_source: str = ""
+
+
+# The two diarizers scriba has used (diarize.py, `_default_model`). Written here because the
+# list of jobs reads them, and importing that module loads torch: seconds and half a
+# gigabyte each time the app comes to the front.
+DIARIZERS = ("pyannote/speaker-diarization-community-1", "pyannote/speaker-diarization-3.1")
+
+
+def diar_fingerprint(model: str, low: int | None, high: int | None, device: str) -> str:
+    # The device belongs here. config.py offers cpu as the way to check a
+    # suspected Metal problem, and without this the check reused the Metal
+    # result and proved nothing.
+    payload = {"model": model, "min": low, "max": high, "device": device}
+    return hashlib.sha1(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
+
+
+@functools.cache
+def _counts_by_fingerprint() -> dict[str, tuple[str, int | None, int | None]]:
+    counts = (None, *range(1, 13))
+    models = dict.fromkeys((*DIARIZERS, os.environ.get("SCRIBA_DIARIZATION_MODEL") or DIARIZERS[0]))
+    return {diar_fingerprint(model, low, high, device): (model, low, high)
+            for model in models for device in ("auto", "cpu", "mps")
+            for low in counts for high in counts
+            if low is None or high is None or low <= high}
+
+
+def counts_behind(fingerprint: str, model: str | None = None) -> dict[str, int | None] | None:
+    """The speaker count a diarization was made with, or None for none.
+
+    The fingerprint is a hash of the count with the model and the device, so every count
+    the app or a command line could have given, 1 to 12 for each bound or neither (the
+    app's stepper stops at 12), is tried against it. One that nothing here gives (a count
+    of 40) is left alone, and so is one of another model when `model` says which is asked.
+    """
+    made_by, low, high = _counts_by_fingerprint().get(fingerprint, ("", None, None))
+    if (low is None and high is None) or model not in (None, made_by):
+        return None
+    return {"min": low, "max": high}
+
+
+def _chosen_speakers(state: dict) -> int:
+    counts = state.get("speaker_counts")
+    if counts is None and state.get("diar_fingerprint"):
+        # Made before the count was kept. Without it the app said "the number was left
+        # open" of a recording somebody had given a number for, and did it again without.
+        counts = counts_behind(state["diar_fingerprint"])
+    if not isinstance(counts, dict) or counts.get("min") != counts.get("max"):
+        return 0
+    return counts["min"] if isinstance(counts.get("min"), int) else 0
 
 
 def process_start(pid: int) -> str | None:
@@ -102,8 +175,76 @@ def running_pid(job_dir: Path) -> int | None:
     return pid
 
 
+def read_state(job_dir: Path) -> dict[str, Any]:
+    """A job's state, or an empty one when there is nothing to read.
+
+    ValueError covers both a malformed document and invalid UTF-8, which is what a file
+    half-written by a killed run looks like. Letting either escape lost the whole
+    listing, so every other job became invisible and prune could not run at all. And
+    valid JSON that is not an object, null, a list, a bare string, parses and then ends
+    the listing at the first .get() with an AttributeError.
+    """
+    try:
+        state = json.loads((job_dir / "state.json").read_text())
+    except (ValueError, OSError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def has_documents(job_dir: Path) -> bool:
+    """Whether a run of this job ever got as far as writing something to read.
+
+    Not counting dotfiles. The Finder drops a .DS_Store into any folder somebody
+    opens, and a job whose only "output" was that was listed as done, with a document
+    nobody could find.
+    """
+    try:
+        return any(p.name[0] != "." for p in (job_dir / "output").iterdir())
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def _one_writer(job_dir: Path) -> Iterator[None]:
+    """Hold the job folder while its state is read, changed and written back.
+
+    A lock on the folder itself, so it leaves no file behind and goes with the process
+    that holds it. Where the disk has no locks the work goes on without one.
+    """
+    fd = os.open(job_dir, os.O_RDONLY)
+    try:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def save_state(job_dir: Path, state: dict[str, Any]) -> None:
+    """Write the state of a job that a run is holding in memory.
+
+    A run reads the state once and writes the whole of it many times, so a recording
+    archived in the meantime came back to the list at the next stage. What only other
+    processes change is taken from the disk again first.
+    """
+    with _one_writer(job_dir):
+        on_disk = read_state(job_dir)
+        state.update({k: on_disk[k] for k in _FROM_OUTSIDE if k in on_disk})
+        write_atomic(job_dir / "state.json",
+                     json.dumps(state, indent=2, ensure_ascii=False, default=str))
+
+
 def _dir_size_mb(path: Path) -> float:
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) / 1_048_576
+    # File by file and forgiving: a run creates and renames scratch files in the folder
+    # being measured, and one gone between its listing and its size lost the whole list.
+    total = 0
+    for folder, _, names in os.walk(path):
+        for name in names:
+            try:
+                total += os.stat(os.path.join(folder, name)).st_size
+            except OSError:
+                pass
+    return total / 1_048_576
 
 
 def inventory() -> list[JobRow]:
@@ -120,35 +261,15 @@ def inventory() -> list[JobRow]:
     for job_dir in JOBS_DIR.iterdir():
         if not job_dir.is_dir():
             continue
-        state: dict = {}
-        state_path = job_dir / "state.json"
-        if state_path.exists():
-            try:
-                state = json.loads(state_path.read_text())
-            except (ValueError, OSError):
-                # ValueError covers both a malformed document and invalid UTF-8,
-                # which is what a file half-written by a killed run looks like.
-                # Letting either escape lost the whole listing, so every other job
-                # became invisible and prune could not run at all.
-                state = {}
-        if not isinstance(state, dict):
-            # Valid JSON that is not an object: null, a list, a bare string. It
-            # parses, so nothing above catches it, and the first .get() call ends
-            # the listing with an AttributeError.
-            state = {}
-
-        out_dir = job_dir / "output"
-        # Not counting dotfiles. The Finder drops a .DS_Store into any folder
-        # somebody opens, and a job whose only "output" was that was listed as
-        # done, with a document nobody could find.
-        has_output = out_dir.exists() and any(
-            p.name[0] != "." for p in out_dir.iterdir())
+        state = read_state(job_dir)
+        has_output = has_documents(job_dir)
         has_transcript = (job_dir / "transcript.json").exists()
         has_diar = (job_dir / "diarization.json").exists()
 
+        running = running_pid(job_dir) is not None
         if has_output:
             what = "done"
-        elif running_pid(job_dir):
+        elif running:
             # Being worked on this minute, by whichever scriba started it. Until
             # this state existed the app described a run in progress with the
             # words for a run that had failed.
@@ -162,7 +283,10 @@ def inventory() -> list[JobRow]:
         else:
             what = "nothing"
 
-        wav = job_dir / "audio16k.wav"
+        try:
+            audio_mb = (job_dir / "audio16k.wav").stat().st_size / 1_048_576
+        except OSError:
+            audio_mb = 0.0
         source = state.get("source", "")
         rows.append(JobRow(
             path=job_dir,
@@ -174,11 +298,18 @@ def inventory() -> list[JobRow]:
             speakers=len(state.get("matches") or {}),
             names=state.get("names") or {},
             size_mb=_dir_size_mb(job_dir),
-            audio_mb=(wav.stat().st_size / 1_048_576) if wav.exists() else 0.0,
+            audio_mb=audio_mb,
+            earlier_mb=_dir_size_mb(job_dir / earlier.FOLDER),
             has_output=has_output,
             archived=bool(state.get("archived")),
             collection=str(state.get("collection") or ""),
             failed=str(state.get("failed") or ""),
+            voices_missing=bool(state.get("voices_missing")),
+            running=running,
+            chosen_language=(str(state.get("language") or "")
+                             if state.get("language_note") == "set by hand" else ""),
+            chosen_speakers=_chosen_speakers(state),
+            recorded_source=str(state.get("recorded_source") or ""),
         ))
 
     return sorted(rows, key=lambda r: (r.recorded or "0000", r.source_name), reverse=True)
@@ -189,20 +320,17 @@ def _edit_state(job_dir: Path, **changes) -> bool:
 
     Read, alter, write through the same atomic rename everything else uses. A
     job's state carries the transcript fingerprints and the names somebody typed
-    in, so a truncated write here costs the work rather than a flag.
+    in, so a truncated write here costs the work rather than a flag. One that is
+    damaged already is copied to `earlier/` first: the names may still be in it.
     """
-    from .config import write_atomic
-
-    path = job_dir / "state.json"
-    state: dict = {}
-    if path.exists():
-        try:
-            loaded = json.loads(path.read_text())
-            state = loaded if isinstance(loaded, dict) else {}
-        except (ValueError, OSError):
-            state = {}
-    state.update(changes)
-    write_atomic(path, json.dumps(state, indent=2, ensure_ascii=False, default=str))
+    with _one_writer(job_dir):
+        state = read_state(job_dir)
+        path = job_dir / "state.json"
+        if not state and path.exists() and path.read_text(errors="replace").strip() != "{}":
+            earlier.keep(job_dir, [path])
+        state.update(changes)
+        write_atomic(job_dir / "state.json",
+                     json.dumps(state, indent=2, ensure_ascii=False, default=str))
     return True
 
 
@@ -223,19 +351,18 @@ def forget(job_dir: Path, *, with_source: bool = False) -> float:
     can be made again from the recording; the recording cannot be made again from
     anything, and somebody clearing a list is not usually asking to lose the
     audio of a conversation that already happened.
+
+    Refused while the job is running. The run went on without its folder, failed at
+    the next file it opened, and left a new folder with the remains in it.
     """
     if not job_dir.is_dir():
         return 0.0
+    if pid := running_pid(job_dir):
+        raise RuntimeError(f"{job_dir.name} is being transcribed by another scriba right now "
+                           f"(process {pid}). Stop that run or wait until it ends: nothing "
+                           "was deleted.")
     freed = _dir_size_mb(job_dir)
-
-    source = ""
-    state_path = job_dir / "state.json"
-    if state_path.exists():
-        try:
-            loaded = json.loads(state_path.read_text())
-            source = loaded.get("source", "") if isinstance(loaded, dict) else ""
-        except (ValueError, OSError):
-            source = ""
+    source = read_state(job_dir).get("source", "")
 
     shutil.rmtree(job_dir, ignore_errors=True)
 
@@ -247,25 +374,34 @@ def forget(job_dir: Path, *, with_source: bool = False) -> float:
     return freed
 
 
-def prune(rows: list[JobRow], *, audio: bool, empty: bool,
+def prune(rows: list[JobRow], *, audio: bool, empty: bool, kept: bool = False,
           dry_run: bool = True) -> list[tuple[Path, float]]:
     """Remove what can be rebuilt, and nothing else.
 
     Deliberately narrow. Transcripts and diarization cost minutes of CPU each and are
     never touched here. The prepared audio is a conversion of a file that still exists,
     and a job that produced nothing is the residue of a run that failed.
+
+    `kept` is the exception, and is only ever asked for by name: the copies from before
+    a second run (earlier.py) cannot be made again by anything. A job that holds some is
+    not an empty one, whatever else is missing from it.
     """
     targets: list[tuple[Path, float]] = []
 
     for row in rows:
-        if row.state == "running":
-            # Its audio is being read this minute and its emptiness is temporary.
+        if running_pid(row.path):
+            # Its audio is being read this minute and its emptiness is temporary. Asked
+            # of the folder and not of the row: a finished recording that is being
+            # transcribed again is listed as done, and the rows are as old as the time
+            # somebody took to answer "Go ahead?".
             continue
-        if empty and row.state == "nothing":
+        if empty and row.state == "nothing" and not row.earlier_mb:
             targets.append((row.path, row.size_mb))
             continue
         if audio and row.audio_mb > 0:
             targets.append((row.path / "audio16k.wav", row.audio_mb))
+        if kept and row.earlier_mb > 0:
+            targets.append((row.path / earlier.FOLDER, row.earlier_mb))
 
     if not dry_run:
         for path, _ in targets:

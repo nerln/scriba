@@ -38,6 +38,11 @@ final class Rig {
             echo "run $b" >> '\(log.path)'
             case "$b" in
               slow*) exec sleep 5 ;;
+              held*) exec 3<&0; cat <&3 > /dev/null & c=$!; sleep 0.6
+                     if kill -0 $c 2> /dev/null; then kill $c; exit 0; fi
+                     echo "[scriba:error] its input was closed"; exit 1 ;;
+              late*) trap 'sleep 1; exit 15' TERM; sleep 9 > /dev/null 2>&1 & wait ;;
+              killed*) sleep 0.2; echo "diarization: on mps"; kill -9 $$ ;;
               bad*)  sleep 0.2; echo "[scriba:error] $b is not audio"; sleep 0.4; exit 1 ;;
               quiet*) sleep 0.2; echo "something unrelated"; exit 1 ;;
               token*) echo "[scriba:error] [scriba:error:hf-token] Add a token."; sleep 0.2; exit 1 ;;
@@ -47,7 +52,9 @@ final class Rig {
             esac ;;
           name)
             echo "name $b" >> '\(log.path)'
-            sleep 0.8; exit 0 ;;
+            sleep 0.8
+            case "$b" in refused*) echo "[scriba:error] $b is busy"; exit 1 ;; esac
+            exit 0 ;;
           jobs)
             case "$4" in
               list)
@@ -61,7 +68,9 @@ final class Rig {
                 sleep 0.3
                 if [ "$6" = "--undo" ]; then rm -f "$D/archived"; else touch "$D/archived"; fi ;;
               forget)
-                sleep 0.3; touch "$D/forgotten" ;;
+                sleep 0.3
+                if [ -f "$D/busy" ]; then exit 1; fi
+                touch "$D/forgotten" ;;
             esac ;;
           *) exit 1 ;;
         esac
@@ -86,9 +95,14 @@ final class Rig {
     let notifier = FakeNotifier()
     var frontmost = true
 
+    /// With a folder of its own for the recordings: looking around reads it, and the
+    /// real one is somebody's conversations.
     func model(recorder: Recorder? = nil) -> AppModel {
-        AppModel(defaults: defaults, awake: power.awake(), notifier: notifier,
-                 isFrontmost: { [unowned self] in self.frontmost }, recorder: recorder)
+        let own = Recorder(directory: dir.appendingPathComponent("recordings"),
+                           defaults: defaults, spares: [])
+        return AppModel(defaults: defaults, awake: power.awake(), notifier: notifier,
+                        isFrontmost: { [unowned self] in self.frontmost },
+                        recorder: recorder ?? own)
     }
 
     /// Make the job list hold the one recording, "a".
@@ -119,15 +133,18 @@ final class Rig {
     }
 }
 
-/// Wait for a condition the main actor will make true.
+/// Wait for a condition the main actor will make true, for `seconds` at least.
+///
+/// Counted in looks and not by the clock. On a busy Mac one test can hold the main
+/// thread for a minute, and a limit in seconds was over by the time the code being
+/// waited for had its first turn.
 @MainActor
 func eventually(_ seconds: Double = 20, _ condition: () -> Bool) async -> Bool {
-    let deadline = Date().addingTimeInterval(seconds)
-    while !condition() {
-        if Date() > deadline { return false }
+    for _ in 0..<Int(seconds / 0.02) {
+        if condition() { return true }
         try? await Task.sleep(nanoseconds: 20_000_000)
     }
-    return true
+    return condition()
 }
 
 @MainActor
@@ -705,15 +722,15 @@ struct StandInInterpreterTests {
             #expect(rig.power.begun.count == 1)
         }
 
-        // MARK: a stop that is still finishing
+        // MARK: quitting while recording
 
-        @Test("quitting while a stop is finishing waits for it: the file is closed and queued first")
+        @Test("what the quit does closes and queues the file at once, with a speech model that never finishes")
         func quitDuringAStop() async throws {
             let rig = Rig(); defer { rig.cleanup() }
             let folder = InputChangeTests.Folder()
             let engine = FakeEngine(format: InputChangeTests.format(48_000))
             let live = FakeLive()
-            live.finishTakes = 0.4
+            live.finishTakes = 60
             let recorder = Recorder(directory: folder.url, defaults: folder.defaults,
                                     makeEngine: { engine }, microphoneAllowed: { true },
                                     makeLive: { _, _ in live })
@@ -723,20 +740,17 @@ struct StandInInterpreterTests {
             #expect(recorder.isRecording)
             await InputChangeTests.play(engine, 1.5)
 
-            // The Stop button, then Cmd-Q in the second the analyzer takes to finish.
-            let pressed = Task { await model.stopRecording() }
-            await idle(0.1)
-            #expect(recorder.isRecording)
-            let quit = await model.stopRecording()
-
-            let url = try #require(quit)
+            // Not awaited: the quit cannot wait, so all of it has to be done on return.
+            let url = try #require(model.closeRecording())
             #expect(!recorder.isRecording)
-            #expect(live.finished)
+            #expect(!live.finished)
             // Closed at its real length, and in the queue once, as it would be after a Stop.
             let file = try AVAudioFile(forReading: url)
             #expect(file.length >= 70_000 && file.length <= 74_000)
             #expect(model.queue.items.map(\.path) == [canonicalPath(url.path)])
-            #expect(await pressed.value == url)
+            // And in the list the next launch reads.
+            #expect(rig.model().queue.items.map(\.path) == [canonicalPath(url.path)])
+            #expect(model.closeRecording() == nil)
             #expect(model.queue.items.count == 1)
         }
 
@@ -889,6 +903,7 @@ struct StandInInterpreterTests {
             let recorder = Recorder(directory: folder.url, defaults: folder.defaults,
                                     makeEngine: { engine }, microphoneAllowed: { true })
             recorder.restartPause = 0.01
+            recorder.restartAttempts = 3
             let model = rig.model(recorder: recorder)
             var left: [UUID?] = []
             let watch = model.recordingEnded.sink { left.append($0) }
@@ -909,6 +924,8 @@ struct StandInInterpreterTests {
             #expect(model.notice?.contains("could not be started again") == true)
             #expect(left == [item.id])
             #expect(rig.power.held == 0)
+            // Also outside the window, which may be closed, with Scriba in front.
+            #expect(rig.notifier.posted.map(\.body).last?.contains("The recording has stopped") == true)
         }
     }
 
@@ -950,7 +967,7 @@ struct StandInInterpreterTests {
 
             store.reload()
             await idle(0.15)
-            await store.forget(jobDir: "/jobs/a", withSource: false)
+            #expect(await store.forget(jobDir: "/jobs/a"))
             #expect(store.jobs.isEmpty)
 
             var cameBack = false
@@ -960,6 +977,19 @@ struct StandInInterpreterTests {
             })
             #expect(!cameBack)
             #expect(store.jobs.isEmpty)
+        }
+
+        @Test("a deletion the engine refuses says so, and the row comes back")
+        func refusedDeletion() async {
+            let rig = Rig(); defer { rig.cleanup() }
+            rig.listAJob()
+            FileManager.default.createFile(atPath: rig.dir.appendingPathComponent("busy").path,
+                                           contents: Data())
+            let store = JobsStore()
+            await store.reloadAndWait()
+            let deleted = await store.forget(jobDir: "/jobs/a")
+            #expect(!deleted)
+            #expect(await eventually { store.jobs.count == 1 && !store.isLoading })
         }
 
         @Test("with nothing done in between, a read replaces the list as before")

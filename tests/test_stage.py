@@ -316,7 +316,9 @@ def test_the_transcription_stage_reports_where_it_runs_and_writes_the_file(
 
     assert heard == ["transcription: small in it (CPU, int8)"]
     assert seen[0].model == "small"
-    assert json.loads(out.read_text()) == {
+    written = json.loads(out.read_text())
+    assert written.pop("made_with")["settings"]["model"] == "small"
+    assert written == {
         "segments": [{"start": 0.0, "end": 1.0, "text": "Ciao."}],
         "language": "it", "word_level": True}
 

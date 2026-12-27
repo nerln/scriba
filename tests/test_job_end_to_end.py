@@ -33,8 +33,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import soundfile
 
-from scriba import asr, audio, config, diarize as diarize_mod, export, jobs, lang, pipeline
+from scriba import (asr, audio, config, conversations, diarize as diarize_mod, export, jobs, lang,
+                    pipeline, recipes)
 from scriba import voices as V
 from scriba.config import Settings
 
@@ -630,12 +632,12 @@ def test_saving_names_never_runs_a_stage(tmp_path, monkeypatch):
 def test_the_speech_time_comes_from_the_diarization_on_disk(tmp_path, monkeypatch):
     job, _ = run_told_two_speakers(tmp_path, monkeypatch)
 
-    assert job._cached_speech_time() == {"SPEAKER_00": 70.0, "SPEAKER_01": 40.0}
+    assert job._voices_on_disk().speech_time() == {"SPEAKER_00": 70.0, "SPEAKER_01": 40.0}
 
     (job.dir / "diarization.json").write_text("{ not json")
-    assert job._cached_speech_time() is None
+    assert job._voices_on_disk() is None
     (job.dir / "diarization.json").unlink()
-    assert job._cached_speech_time() is None
+    assert job._voices_on_disk() is None
 
 
 def test_naming_a_job_that_never_got_as_far_as_documents_says_so(tmp_path, monkeypatch):
@@ -878,7 +880,8 @@ def test_a_run_is_refused_while_another_process_is_working_on_the_job(
         job.run()
 
     assert str(caught.value) == ("This recording is already being transcribed by "
-                                 f"another scriba (process {other_process.pid}).")
+                                 "another scriba, or its names are being saved "
+                                 f"(process {other_process.pid}).")
     # Nothing of the other run was touched: its note, its state, its folder.
     assert json.loads(note.read_text())["pid"] == other_process.pid
     assert "failed" not in json.loads(job.state_path.read_text())
@@ -932,7 +935,7 @@ def test_the_command_line_says_it_in_a_marker_and_exits_non_zero(
 
     assert outcome.exit_code == 1
     assert ("[scriba:error] This recording is already being transcribed by another "
-            f"scriba (process {other_process.pid}).") in outcome.output.splitlines()
+            f"scriba, or its names are being saved (process {other_process.pid}).") in outcome.output.splitlines()
 
 
 # --------------------------------------------------------------------------- #
@@ -1454,7 +1457,7 @@ def test_a_refused_save_says_so_in_a_marker(tmp_path, monkeypatch, other_process
     assert outcome.exit_code == 1
     assert marker_lines(outcome) == [
         "[scriba:error] This recording is already being transcribed by another "
-        f"scriba (process {other_process.pid})."]
+        f"scriba, or its names are being saved (process {other_process.pid})."]
 
 
 def test_a_voice_the_recording_does_not_have_is_a_marker_on_one_line(
@@ -1506,14 +1509,33 @@ def test_a_job_with_nothing_to_write_from_is_a_marker(tmp_path, monkeypatch):
 
 
 def test_a_recording_that_is_gone_is_a_marker(tmp_path, monkeypatch):
+    """Gone, and never transcribed: there is no job to put a name in."""
     job, _ = run_told_two_speakers(tmp_path, monkeypatch)
     job.source.unlink()
+    job.source = job.source.with_name("mai trascritta.m4a")
 
     outcome = name_it(job, "SPEAKER_01=" + HAND_NAME)
 
     assert outcome.exit_code == 1
     (line,) = marker_lines(outcome)
     assert line.startswith("[scriba:error] ") and "is no longer at" in line
+
+
+@pytest.mark.parametrize("by_folder", [True, False])
+def test_a_finished_recording_that_was_moved_can_still_be_named(
+        tmp_path, monkeypatch, by_folder):
+    """This used to be the refusal above. The names were typed first and lost then, and
+    nothing that saving them needs is in the recording."""
+    job, _ = run_told_two_speakers(tmp_path, monkeypatch)
+    job.source.unlink()
+    if by_folder:
+        job.source = job.dir
+
+    outcome = name_it(job, "SPEAKER_01=" + HAND_NAME)
+
+    assert outcome.exit_code == 0, outcome.output
+    assert json.loads(job.state_path.read_text())["names"] == {"SPEAKER_01": HAND_NAME}
+    assert V.VoiceRegistry().by_name(HAND_NAME) is not None
 
 
 def test_a_save_that_works_prints_no_marker_and_a_terminal_none_at_all(
@@ -1586,3 +1608,332 @@ def test_no_hint_when_every_voice_has_a_name(tmp_path, monkeypatch):
 
     assert outcome.exit_code == 0, outcome.output
     assert "scriba name" not in outcome.output
+
+
+# --------------------------------------------------------------------------- #
+# 16. two people in one segment, in every file and after every rewrite
+# --------------------------------------------------------------------------- #
+
+QUESTION, ANSWER = "Hai portato la chiave della cantina?", "No."
+
+
+def job_with_two_people_in_a_segment(tmp_path, monkeypatch) -> pipeline.Job:
+    """A segment that holds a question and its answer, with the times of its words."""
+    job = build_job(tmp_path, monkeypatch, [
+        ("SPEAKER_00", 0.0, 20.0, "unused"), ("SPEAKER_01", 20.0, 40.0, "unused")])
+    spoken = QUESTION.split()
+    words = [{"word": w, "start": 17.0 + i * 0.5, "end": 17.4 + i * 0.5}
+             for i, w in enumerate(spoken)]
+    words.append({"word": ANSWER, "start": 20.1, "end": 20.4})
+    monkeypatch.setattr(asr, "transcribe", lambda wav, s_, **kw: asr.Transcript(
+        segments=[{"start": 17.0, "end": 20.4, "text": f"{QUESTION} {ANSWER}",
+                   "words": [dict(w) for w in words]}],
+        language=s_.language, word_level=True))
+    stub_registry(monkeypatch, {})
+    return job
+
+
+def text_of(result: pipeline.JobResult, suffix: str) -> str:
+    return next(p for p in result.outputs if p.suffix == suffix).read_text()
+
+
+def lines_on_disk(job: pipeline.Job) -> list[tuple[str, str]]:
+    return [(t["speaker"], t["text"])
+            for t in json.loads((job.dir / "turns.json").read_text())]
+
+
+TWO_LINES = [("SPEAKER_00", QUESTION), ("SPEAKER_01", ANSWER)]
+
+
+def test_a_question_and_its_answer_are_two_lines_in_every_file(tmp_path, monkeypatch):
+    job = job_with_two_people_in_a_segment(tmp_path, monkeypatch)
+    result = job.run()
+
+    assert lines_on_disk(job) == TWO_LINES
+    assert f"]: {QUESTION}\n" in source_doc_of(result)
+    assert f"[Voce 1] {QUESTION}\n" in text_of(result, ".srt")
+    assert f"[Voce 2] {ANSWER}\n" in text_of(result, ".srt")
+    assert f"<v Voce 2>{ANSWER}\n" in text_of(result, ".vtt")
+    track = json.loads((job.dir / "words.json").read_text())
+    assert [who for *_, who in track] == ["SPEAKER_00"] * 6 + ["SPEAKER_01"]
+
+
+def test_the_subtitles_keep_the_names_after_a_voice_is_named(tmp_path, monkeypatch):
+    """They were written from the transcript as it is on disk, which names nobody."""
+    job = job_with_two_people_in_a_segment(tmp_path, monkeypatch)
+    job.run()
+    result = job.set_names({"SPEAKER_01": HAND_NAME})
+
+    assert f"[{HAND_NAME}] {ANSWER}\n" in text_of(result, ".srt")
+    assert f"<v {HAND_NAME}>{ANSWER}\n" in text_of(result, ".vtt")
+    assert "Non attribuito" not in text_of(result, ".srt")
+
+
+def test_an_older_recording_gets_its_lines_right_without_being_transcribed(
+        tmp_path, monkeypatch):
+    """What is on disk from before: the question and the answer under one name."""
+    job = job_with_two_people_in_a_segment(tmp_path, monkeypatch)
+    job.run()
+    (job.dir / "turns.json").write_text(json.dumps([
+        {"speaker": "SPEAKER_00", "start": 17.0, "end": 20.4,
+         "text": f"{QUESTION} {ANSWER}", "confidence": 0.8}]))
+    (job.dir / "words.json").write_text("[]")
+
+    result = job.rewrite()
+
+    assert lines_on_disk(job) == TWO_LINES
+    assert f"]: {ANSWER}\n" in source_doc_of(result)
+    assert len(json.loads((job.dir / "words.json").read_text())) == 7
+
+
+def test_a_later_run_that_stopped_halfway_does_not_lend_its_voices(tmp_path, monkeypatch):
+    """Its voices are on disk with the same labels on other people. The names go with the
+    people, and the lines with the voices that are there."""
+    job = job_with_two_people_in_a_segment(tmp_path, monkeypatch)
+    job.run()
+    job.set_names({"SPEAKER_01": HAND_NAME}, enroll=False)
+    (job.dir / "diarization.json").write_text(json.dumps([
+        {"start": 17.0, "end": 20.0, "speaker": "SPEAKER_01"},
+        {"start": 20.1, "end": 20.4, "speaker": "SPEAKER_00"}]))
+
+    result = job.rewrite()
+
+    assert lines_on_disk(job) == [("SPEAKER_01", QUESTION), ("SPEAKER_00", ANSWER)]
+    assert result.names == {"SPEAKER_00": HAND_NAME}
+    assert f"[{HAND_NAME}] {ANSWER}\n" in text_of(result, ".srt")
+
+
+# --------------------------------------------------------------------------- #
+# 17. what the job knows about its own transcript reaches the page
+# --------------------------------------------------------------------------- #
+
+def finished_job_with_a_hole(tmp_path, monkeypatch, **settings) -> pipeline.Job:
+    """A finished run whose second turn, 00:40 to 01:20, the transcriber never wrote."""
+    job = build_job(tmp_path, monkeypatch, TALK, settings=Settings(language="en", **settings))
+    stub_registry(monkeypatch, {})
+    kept = [t for t in TALK if t[1] != 40.0]
+    monkeypatch.setattr(asr, "transcribe", lambda wav, s_, **kw: asr.Transcript(
+        segments=[{"start": a, "end": b, "text": text} for _, a, b, text in kept],
+        language=s_.language, word_level=True))
+    job.run()
+    return job
+
+
+HOLE = "*[00:40, 40 s: somebody speaks, nothing was transcribed]*"
+OLDER = export.words("en")["older_recipe"]
+
+
+def test_a_document_written_again_measures_what_is_missing(tmp_path, monkeypatch):
+    """Regression. The figure was taken when the job ran. A job older than the figure, or
+    given a name a month later, came out with no warning at all."""
+    job = finished_job_with_a_hole(tmp_path, monkeypatch)
+    assert HOLE in source_doc_of(job.rewrite())
+    for key in pipeline.COVERAGE:
+        job.state.pop(key, None)
+    job._save_state()
+
+    for again in (pipeline.Job(job.source, Settings(language="en")).rewrite(),
+                  pipeline.Job(job.source, Settings(language="en"))
+                  .set_names({"SPEAKER_00": HAND_NAME})):
+        doc = source_doc_of(again)
+        assert HOLE in doc
+        assert "00:40 of the 01:50 of speech" in header_line(doc, "- **Not transcribed**")
+        assert payload_of(again)["meta"]["untranscribed_gaps"] == [[40.0, 80.0]]
+
+
+def test_the_page_says_when_the_recipe_is_older(tmp_path, monkeypatch):
+    job = finished_job_with_a_hole(tmp_path, monkeypatch)
+    assert OLDER not in source_doc_of(job.rewrite())          # made just now
+
+    # As the code of before left it: words alone, filed under the hash of that way, and
+    # nothing in the transcript to say what made it.
+    transcript = job.dir / "transcript.json"
+    unsigned = {k: v for k, v in json.loads(transcript.read_text()).items()
+                if k != "made_with"}
+    transcript.write_text(json.dumps(unsigned))
+    job.state["asr_fingerprint"] = recipes.fingerprint(Settings(asr_timestamps=False), "en")
+    assert OLDER in source_doc_of(job.rewrite())
+
+    # Switched off on purpose, the installed recipe is the older one too.
+    job.s.asr_timestamps = False
+    assert OLDER not in source_doc_of(job.rewrite())
+
+
+def test_other_settings_are_not_an_older_recipe(tmp_path, monkeypatch):
+    """`scriba name` is never given the model the run was given."""
+    job = finished_job_with_a_hole(tmp_path, monkeypatch, model="medium")
+    later = pipeline.Job(job.source, Settings(language="en"))
+    assert later.state["asr_fingerprint"] != later._asr_fingerprint()
+    assert OLDER not in source_doc_of(later.rewrite())
+
+
+def test_a_run_without_voices_forgets_the_figure_of_the_one_before(tmp_path, monkeypatch):
+    job = finished_job_with_a_hole(tmp_path, monkeypatch)
+    (job.dir / "diarization.json").unlink()
+    alone = pipeline.Job(job.source, Settings(language="en", diarize=False))
+
+    doc = source_doc_of(alone.run())
+
+    assert not set(pipeline.COVERAGE) & set(alone.state)
+    assert "the voices were not separated" in header_line(doc, "- **Attribution**")
+    assert "nothing was transcribed" not in doc
+
+
+def test_a_name_given_to_two_voices_is_one_participant(tmp_path, monkeypatch):
+    job = build_job(tmp_path, monkeypatch, TALK, settings=Settings(language="en"))
+    stub_registry(monkeypatch, {})
+    job.run()
+    doc = source_doc_of(job.set_names({"SPEAKER_00": HAND_NAME, "SPEAKER_01": HAND_NAME}))
+    assert header_line(doc, "- **Participants**") == (
+        f"- **Participants**: {HAND_NAME} (01:50 of speech)")
+
+
+def conversations_found(job: pipeline.Job) -> None:
+    """What `scriba conversations` leaves: the second one was in French."""
+    folder = job.dir / "output" / "conversations"
+    folder.mkdir(parents=True)
+    (folder / "02.md").write_text("# 2")
+    (folder / "conversations.json").write_text(json.dumps([
+        {"index": 1, "start": 0.0, "end": 39.0, "language": "en", "retranscribed": False},
+        {"index": 2, "start": 40.0, "end": 80.0, "language": "fr", "retranscribed": True}]))
+
+
+def test_a_stretch_transcribed_again_in_its_language_is_marked(tmp_path, monkeypatch):
+    job = build_job(tmp_path, monkeypatch, TALK, settings=Settings(language="en"))
+    stub_registry(monkeypatch, {})
+    job.run()
+    conversations_found(job)
+
+    doc = source_doc_of(job.rewrite())
+
+    note = next(ln for ln in doc.splitlines() if ln.startswith("*["))
+    assert note.startswith("*[00:40 to 01:20: ") and note.endswith("conversations/02.md]*")
+    assert doc.index("[00:00]:") < doc.index(note) < doc.index("[00:40]:")
+    assert "in another language, fr" in header_line(doc, "- **Language**")
+
+    # Half a file, or one of another shape, is no reason to lose the document.
+    index = job.dir / "output" / "conversations" / "conversations.json"
+    for broken in ("[{", "{}", '[{"retranscribed": true}]', "[3]"):
+        index.write_text(broken)
+        assert "in another language" not in source_doc_of(job.rewrite())
+
+
+def test_splitting_a_recording_tells_its_document_and_a_new_transcript_the_index(
+        tmp_path, monkeypatch):
+    """The whole way round: a run, `scriba conversations`, and another run."""
+    log: list[str] = []
+    job = build_job(tmp_path, monkeypatch, TALK, settings=Settings(language="en"), log=log)
+    stub_registry(monkeypatch, {})
+    doc = source_doc_of(job.run())
+    assert "in another language" not in doc
+    # As the code of before left it, with one line for two people.
+    (job.dir / "turns.json").write_text(json.dumps([
+        {"speaker": "SPEAKER_00", "start": 0.0, "end": 110.0, "confidence": 0.6,
+         "text": " ".join(t for *_, t in TALK)}]))
+    noise = np.random.default_rng(0).normal(0, 0.01, 16_000 * int(DURATION))
+    soundfile.write(str(job.wav), noise.astype("float32"), 16_000)
+    monkeypatch.setattr(lang, "detect", lambda clip, **kw: lang.LanguageGuess(
+        language="fr", confidence=1.0, votes={}, samples=[], reliable=True, note="clear",
+        agreement=1.0, strength=1.0))
+
+    def in_french(target, payload, **kw):
+        for item in payload["items"]:
+            Path(item["out"]).write_text(json.dumps({"language": "fr", "segments": [
+                {"start": 0.0, "end": 60.0, "text": "On reprend la semaine prochaine."}]}))
+
+    with monkeypatch.context() as m:
+        m.setattr(pipeline.stage, "call", in_french)
+        conversations.run(job, summaries=False)
+
+    pages = job.dir / "output" / "conversations"
+    assert "On reprend la semaine prochaine." in (pages / "01.md").read_text()
+    doc = next((job.dir / "output").glob("*(source).md")).read_text()
+    assert "conversations/01.md]*" in doc and "in another language, fr" in doc
+
+    old = conversations.HEADINGS["it"]["old"]
+    log.clear()
+    pipeline.Job(job.source, Settings(language="en"), report=log.append).run()
+    assert old not in (pages / "index.md").read_text()
+    assert not any("older transcript" in line for line in log)
+
+    again = [(who, a, b, text + " E poi basta.") for who, a, b, text in TALK]
+    monkeypatch.setattr(asr, "transcribe", lambda wav, s_, **kw: asr.Transcript(
+        segments=[{"start": a, "end": b, "text": text} for _, a, b, text in again],
+        language=s_.language, word_level=False))
+    pipeline.Job(job.source, Settings(language="en"), report=log.append).run(force="asr")
+    assert old in (pages / "index.md").read_text()
+    assert any("the index describes an older transcript" in line for line in log)
+
+
+def test_another_recording_at_the_same_path_leaves_nothing_of_the_first(tmp_path, monkeypatch):
+    job = finished_job_with_a_hole(tmp_path, monkeypatch)
+    conversations_found(job)
+    job.source.write_bytes(b"another conversation, recorded over the first one")
+
+    later = pipeline.Job(job.source, Settings(language="en"))
+    later._drop_stale_cache()
+
+    assert not set(pipeline.COVERAGE) & set(later.state)
+    assert later._other_languages("en") == []
+    # The pages of the first one are put away whole, with the index that explains them.
+    (moved,) = (job.dir / "earlier").glob("conversations *")
+    assert {p.name for p in moved.iterdir()} == {"02.md", "conversations.json"}
+
+
+# --------------------------------------------------------------------------- #
+# 18. every format of a rewrite says the same thing
+# --------------------------------------------------------------------------- #
+
+def test_the_subtitles_keep_their_voices_when_a_name_is_saved(tmp_path, monkeypatch):
+    """Regression. The rewrite took the segments of transcript.json, which never carry a
+    speaker: after a Save every subtitle was unattributed and the JSON had no voices."""
+    job = build_job(tmp_path, monkeypatch, TALK, settings=Settings(language="en"))
+    stub_registry(monkeypatch, {})
+    first = payload_of(job.run())
+
+    result = job.set_names({"SPEAKER_01": HAND_NAME})
+
+    subtitles = next(p for p in result.outputs if p.suffix == ".srt").read_text()
+    captions = next(p for p in result.outputs if p.suffix == ".vtt").read_text()
+    assert subtitles.count("[Voice 1]") == 2 and subtitles.count(f"[{HAND_NAME}]") == 1
+    assert f"<v {HAND_NAME}>" in captions
+    assert "Unattributed" not in subtitles + captions
+    again = payload_of(result)
+    assert again["segments"] == first["segments"]
+    assert again["turns"] == first["turns"]
+
+
+def test_a_rewrite_never_mixes_the_words_of_two_transcripts(tmp_path, monkeypatch):
+    """Regression. Run again, transcribed, stopped at the diarization: the transcript is
+    new and the turns are the old ones. The next Save wrote half of each."""
+    job = build_job(tmp_path, monkeypatch, TALK, settings=Settings(language="en"))
+    stub_registry(monkeypatch, {})
+    job.run()
+    transcript = job.dir / "transcript.json"
+    heard = json.loads(transcript.read_text())
+    heard["segments"][1]["text"] = "Quello che si sente davvero."
+    transcript.write_text(json.dumps(heard))
+
+    result = job.set_names({"SPEAKER_01": HAND_NAME})
+
+    written = [p.read_text() for p in result.outputs]
+    written += [(job.dir / name).read_text() for name in ("turns.json", "words.json")]
+    for text in written:
+        assert "Quello che si sente davvero." in text
+        assert "raccolta dei dati" not in text
+
+
+def test_without_the_voices_on_disk_the_turns_stay_and_it_is_said(tmp_path, monkeypatch):
+    job = build_job(tmp_path, monkeypatch, TALK, settings=Settings(language="en"))
+    stub_registry(monkeypatch, {})
+    job.run()
+    before = (job.dir / "turns.json").read_text()
+    (job.dir / "diarization.json").unlink()
+    log: list[str] = []
+    job.report = log.append
+
+    doc = source_doc_of(job.rewrite())
+
+    assert (job.dir / "turns.json").read_text() == before
+    assert "**Voice 2 (unidentified)** [00:40]:" in doc
+    assert any("no separated voices on disk" in line for line in log)

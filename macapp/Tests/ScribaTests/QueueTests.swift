@@ -143,7 +143,7 @@ struct QueueTests {
 
     // MARK: changing it
 
-    @Test("adding the same file twice lists it once, however the path is spelled")
+    @Test("adding the same file twice lists it once, whichever way the path is spelled")
     func addDedupes() {
         var q = Queue()
         let first = q.add([(url: Self.url("a.m4a"), collection: "")])
@@ -217,6 +217,17 @@ struct QueueTests {
         q.add([(url: done, collection: ""), (url: fresh, collection: "")],
               alreadyFinished: [canonicalPath(done.path)])
         #expect(q.items.map(\.askedAgain) == [true, false])
+    }
+
+    @Test("two folders added together, one inside the other, give one row for each recording")
+    func sameFileTwice() {
+        var q = Queue()
+        let inner = URL(fileURLWithPath: "/r/March/a.m4a")
+        let added = q.add([(url: inner, collection: "March"),
+                           (url: URL(fileURLWithPath: "/r/b.m4a"), collection: ""),
+                           (url: inner, collection: "")])
+        #expect(added.count == 2)
+        #expect(q.items.map(\.collection) == ["March", ""])
     }
 
     @Test("a queue saved before asking again existed still reads, and its rows can leave")
@@ -308,7 +319,8 @@ struct QueueTests {
         q.items[1].speakers = 4
         q.items[1].collection = "Inbox"
         let saved = q.saved
-        #expect(saved.map(\.path) == ["/recordings/a.m4a", "/recordings/b.m4a"])
+        #expect(saved.map(\.path) == ["/recordings/a.m4a", "/recordings/b.m4a", "/recordings/c.m4a"])
+        #expect(saved.map(\.failed) == [nil, nil, "x"])
         #expect(saved[1] == Queue.Saved(path: "/recordings/b.m4a", collection: "Inbox",
                                         language: "es", speakers: 4))
     }
@@ -467,7 +479,7 @@ struct InboxTests {
         #expect(offered.allSatisfy { $0.collection == Inbox.collection })
     }
 
-    @Test("a recording is in the inbox when its path is under the folder, however spelled")
+    @Test("a recording is in the inbox when its path is under the folder, whichever way it is spelled")
     func holds() {
         let folder = URL(fileURLWithPath: "/scriba-home/inbox")
         #expect(Inbox.holds("/scriba-home/inbox/a.m4a", in: folder))

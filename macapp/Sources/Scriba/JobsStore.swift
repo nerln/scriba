@@ -22,6 +22,21 @@ struct JobSummary: Codable, Identifiable, Hashable {
     /// Why the last run stopped, in the engine's words. Empty when it did not
     /// stop, or when the folder is from before the engine wrote this down.
     var failed: String = ""
+    /// Transcribed for want of a Hugging Face token, so there is a document with nobody in
+    /// it. Optional, like every field added from here on: a list from an engine
+    /// that does not know it still reads.
+    var voicesMissing: Bool?
+    /// The language and the head count somebody picked by hand for it, empty and 0
+    /// when they were left automatic.
+    var chosenLanguage: String?
+    var chosenSpeakers: Int?
+    /// `sourcePath` spelled as the queue spells it, filled in when the list is read.
+    var spelledPath: String?
+    /// A run is on it now. `state` stays "done" for a recording that has a document
+    /// already, so that the document can be read meanwhile.
+    var running: Bool?
+    /// Where `recorded` comes from, in the engine's words (audio.py, `recorded_at`).
+    var recordedSource: String?
 
     enum CodingKeys: String, CodingKey {
         case jobDir = "job_dir"
@@ -31,6 +46,18 @@ struct JobSummary: Codable, Identifiable, Hashable {
         case sizeMb = "size_mb"
         case hasOutput = "has_output"
         case archived, collection, failed
+        case voicesMissing = "voices_missing"
+        case chosenLanguage = "chosen_language"
+        case chosenSpeakers = "chosen_speakers"
+        case running
+        case recordedSource = "recorded_source"
+    }
+
+    /// The day of the recording, saying so when it is only the day of the file: a memo
+    /// that was exported or copied carries that one.
+    var day: String {
+        guard !recorded.isEmpty, recordedSource?.hasPrefix("file ") == true else { return recorded }
+        return recorded + " (date of the file)"
     }
 
     /// What to show in the list. The engine's words are for a terminal.
@@ -47,10 +74,21 @@ struct JobSummary: Codable, Identifiable, Hashable {
 
     var isFinished: Bool { state == "done" }
 
+    /// The recording it was made from, to compare with what is in the queue. Spelling a
+    /// path asks the disk about every folder on the way, and the window needs all of
+    /// them each time it is drawn.
+    var path: String { spelledPath ?? canonicalPath(sourcePath) }
+
+    func spelled() -> JobSummary {
+        var job = self
+        job.spelledPath = canonicalPath(sourcePath)
+        return job
+    }
+
     /// A run somebody else started, from a terminal or another copy of the app,
     /// is on it this minute. The engine leaves a note in the folder while it
     /// works; without it this row read as a failure for as long as the run took.
-    var isRunningElsewhere: Bool { state == "running" }
+    var isRunningElsewhere: Bool { state == "running" || running == true }
 }
 
 /// The job rows to draw, given which recordings are in the queue right now.
@@ -59,8 +97,15 @@ struct JobSummary: Codable, Identifiable, Hashable {
 /// folder the engine makes for it exists from the first second of the run, so
 /// the list would show the same file twice, with two different descriptions,
 /// after a Stop, after a failure, or when the list was refreshed mid-run.
-func visibleJobs(_ jobs: [JobSummary], hidingQueued paths: Set<String>) -> [JobSummary] {
-    jobs.filter { !paths.contains(canonicalPath($0.sourcePath)) }
+///
+/// A recording that failed here and has a document from before is the exception.
+/// Both rows are true, and hiding the second one hid a transcript that is still
+/// there to be read.
+func visibleJobs(_ jobs: [JobSummary], hidingQueued paths: Set<String>,
+                 failed: Set<String> = []) -> [JobSummary] {
+    jobs.filter { job in
+        !paths.contains(job.path) || (job.isFinished && failed.contains(job.path))
+    }
 }
 
 /// One spelling for a path, so the queue and the engine agree on which file
@@ -87,6 +132,9 @@ struct QueueItem: Identifiable, Hashable {
     }
     let id = UUID()
     let url: URL
+    /// The file this item stands for, spelled the way the engine spells it. Once, when
+    /// the row is made: it was asked of the disk for every row at every redraw.
+    private(set) var path: String
     /// Where it sat relative to the folder it was added from, empty for a file
     /// added on its own.
     var collection: String = ""
@@ -105,19 +153,40 @@ struct QueueItem: Identifiable, Hashable {
     /// somebody dropped it again, which is how a second run is asked for. Only
     /// then does a finished job leave the row in place (`Queue.reconcile`).
     var askedAgain = false
+    /// Its file could not be reached when the app started, because the disk it is on
+    /// was not connected.
+    var isAway = false
 
     /// Something to know about this file that is not a reason to refuse it. The
     /// row is still waiting and the engine still decides: it is told, and it
     /// explains itself if the file turns out to be empty.
-    struct Note: Hashable {
+    struct Note: Hashable, Codable {
         var text: String
         /// A warning is drawn in orange. A hint is only said.
         var isWarning = false
     }
     var note: Note?
+    /// What the app had to say about a recording made here: minutes that are missing,
+    /// silence, that it is one of two parts. Nothing in the file says it, so it is saved
+    /// with the row. The other notes are about the file, and worked out again each time.
+    var said: Note?
 
-    /// The file this item stands for, spelled the way the engine spells it.
-    var path: String { canonicalPath(url.path) }
+    mutating func say(_ text: String, isWarning: Bool = false) {
+        said = Note(text: text, isWarning: isWarning)
+        note = said
+    }
+
+    init(url: URL, collection: String = "") {
+        self.url = url
+        self.collection = collection
+        path = canonicalPath(url.path)
+    }
+
+    /// The disk it is on is connected again. A link on the way there leads somewhere now.
+    mutating func isBack() {
+        isAway = false
+        path = canonicalPath(url.path)
+    }
 }
 
 /// Which reads of the job list may land on screen.
@@ -188,8 +257,14 @@ final class JobsStore: ObservableObject {
     /// no recordings" and "I could not find out" matters: the second one used to
     /// be shown as the first, on a machine holding dozens of transcripts.
     @Published var problem: String?
+    /// The list has been read at least once. Until then an empty `jobs` means
+    /// nobody knows yet, not that there are none.
+    private(set) var hasRead = false
 
     private var gate = ReadGate()
+    /// Somebody asked for the list while it was being read. What that read finds may
+    /// be from before the thing they want to see, so it is read once more.
+    private var askedMeanwhile = false
 
     /// For callers that need the list to be current before they act on it.
     func reloadAndWait() async {
@@ -201,17 +276,19 @@ final class JobsStore: ObservableObject {
         // Reading the list starts a Python interpreter, which takes about three
         // seconds. Command-tabbing in and out a few times used to put three or
         // four of them on the processor at once, each one racing to publish.
-        guard !isLoading else { return }
+        // One more read after this one is as good as any number of them.
+        guard !isLoading else { askedMeanwhile = true; return }
         isLoading = true
         let token = gate.token
         let python = Engine.pythonPath
         let root = Engine.enginePath
+        let folder = Engine.workingFolder
 
         Task.detached(priority: .utility) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: python)
             proc.arguments = ["-m", "scriba.cli", "jobs", "list", "--json"]
-            proc.currentDirectoryURL = URL(fileURLWithPath: root)
+            proc.currentDirectoryURL = folder
             var env = ProcessInfo.processInfo.environment
             env["PYTHONPATH"] = root
             proc.environment = env
@@ -228,7 +305,8 @@ final class JobsStore: ObservableObject {
                     failure = "The engine exited with code \(proc.terminationStatus) "
                             + "when asked for the list of recordings."
                 } else {
-                    loaded = try? JSONDecoder().decode([JobSummary].self, from: data)
+                    loaded = (try? JSONDecoder().decode([JobSummary].self, from: data))?
+                        .map { $0.spelled() }
                     if loaded == nil { failure = "The list of recordings could not be read." }
                 }
             } else {
@@ -240,12 +318,18 @@ final class JobsStore: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isLoading = false
+                let asked = self.askedMeanwhile
+                self.askedMeanwhile = false
+                // Before anybody waiting for the list can look at it: they are on this
+                // actor too, and `isLoading` is up again when they do.
+                defer { if asked { self.reload() } }
                 switch self.gate.landed(token) {
                 case .discard(let readAgain):
                     // Older than something done on screen since: it would undo it.
-                    if readAgain { self.reload() }
+                    if readAgain, !asked { self.reload() }
                 case .apply:
                     self.problem = problem
+                    if result != nil { self.hasRead = true }
                     // Only replace the list with one that was actually read. A failed
                     // read used to empty the sidebar, and the app looked like a fresh
                     // install with nothing in it.
@@ -269,13 +353,16 @@ final class JobsStore: ObservableObject {
         if gate.commandEnded(succeeded: ok) { reload() }
     }
 
-    /// Delete a job folder, and the recording it came from only if asked.
-    func forget(jobDir: String, withSource: Bool) async {
+    /// Delete a job folder. Never the recording: the engine can do that too, and it does
+    /// not go through the Trash. False when the engine refused, which it does while a run
+    /// has the folder; the row is back with the next read.
+    func forget(jobDir: String) async -> Bool {
         gate.commandStarted()
         jobs.removeAll { $0.jobDir == jobDir }
-        let ok = await run(["jobs", "forget", jobDir, "--yes"] + (withSource ? ["--with-source"] : []))
+        let ok = await run(["jobs", "forget", jobDir, "--yes"])
         _ = gate.commandEnded(succeeded: ok)
         reload()
+        return ok
     }
 
     /// One engine command, waited for, output discarded. Says whether it worked.
@@ -286,11 +373,12 @@ final class JobsStore: ObservableObject {
     private func run(_ arguments: [String]) async -> Bool {
         let python = Engine.pythonPath
         let root = Engine.enginePath
+        let folder = Engine.workingFolder
         return await Task.detached(priority: .userInitiated) { () -> Bool in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: python)
             proc.arguments = ["-m", "scriba.cli"] + arguments
-            proc.currentDirectoryURL = URL(fileURLWithPath: root)
+            proc.currentDirectoryURL = folder
             var env = ProcessInfo.processInfo.environment
             env["PYTHONPATH"] = root
             proc.environment = env

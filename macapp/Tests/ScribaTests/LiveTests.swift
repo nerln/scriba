@@ -36,6 +36,11 @@ struct RecorderTests {
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
         buffer.frameLength = frames
         for channel in 0..<Int(format.channelCount) {
+            // Minutes of silence at once: there is nothing to work out, sample by sample.
+            guard amplitude != 0 else {
+                buffer.floatChannelData![channel].update(repeating: 0, count: Int(frames))
+                continue
+            }
             for i in 0..<Int(frames) {
                 let t = Double(i) / format.sampleRate
                 buffer.floatChannelData![channel][i] = amplitude * Float(sin(2 * .pi * 220 * t))
@@ -95,35 +100,42 @@ struct RecorderTests {
         #expect(abs(Double(total) - 2.0 * 48_000) < 4_000)
     }
 
-    @Test("a closed file reports the length it was written with")
+    @Test("a file reports the length it was written with, closed or not")
     func fileHasDuration() throws {
-        // The failure this stands for: quitting mid-recording without closing the
-        // file leaves a WAV header that says nothing, and ffprobe answers N/A when
-        // the pipeline asks how long the recording is.
+        // The failure this stands for: a crash mid-recording left a WAV header that
+        // said zero samples. ffprobe works the length out from the size, but the
+        // system's own readers believe the header.
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("scriba-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let url = dir.appendingPathComponent("recording.wav")
+        let url = try Recorder.reserve(in: dir, stamp: "2026-12-24 10-00-00")
         let format = Self.fileFormat()
         let from = Self.tapFormat()
         let converter = try #require(AVAudioConverter(from: from, to: format))
 
-        var file: AVAudioFile? = try AVAudioFile(forWriting: url, settings: format.settings,
-                                                 commonFormat: .pcmFormatInt16,
-                                                 interleaved: true)
-        for _ in 0..<10 {
+        let file = try WavFile(url: url, sampleRate: 48_000)
+        for _ in 0..<13 {
             let out = try #require(Recorder.convert(Self.tone(from, seconds: 0.2),
                                                     with: converter, to: format))
-            try file?.write(from: out)
+            let samples = UnsafeRawBufferPointer(start: out.int16ChannelData![0],
+                                                 count: Int(out.frameLength) * WavFile.bytesPerFrame)
+            let refused = file.append(samples) != nil
+            #expect(!refused)
         }
-        file = nil          // this is what finalises the header
 
+        // Still open, as a crash would leave it: at most a second is missing.
+        let open = try AVAudioFile(forReading: url)
+        #expect(Double(open.length) / open.fileFormat.sampleRate > 1.5)
+
+        file.close()
         let reread = try AVAudioFile(forReading: url)
         let seconds = Double(reread.length) / reread.fileFormat.sampleRate
-        #expect(abs(seconds - 2.0) < 0.1)
+        #expect(abs(seconds - 2.6) < 0.1)
+        #expect(reread.length == file.frames)
         #expect(reread.fileFormat.channelCount == 1)
+        #expect(reread.fileFormat.sampleRate == 48_000)
     }
 }
 
@@ -196,39 +208,25 @@ struct LiveMeterTests {
 
 struct KeychainTests {
 
-    @Test("what Swift writes is what the engine reads")
-    func roundTrip() throws {
-        // Against a throwaway service name: the real one holds the user's token
-        // and a test has no business touching it. What this checks is that a
-        // generic password written through `security -i` is what
-        // `security find-generic-password -s <service> -w` returns, which is how
-        // config.py reads it. It touches the real Keychain, so it is not in the
-        // filtered runs.
+    @Test("a token saved in a terminal is seen, and removing it leaves none")
+    func removes() throws {
+        // Against a throwaway service name: the real one holds the user's token and a
+        // test has no business touching it. The item is made as `scriba token` makes it
+        // (config.py, `keychain_set`), which is also how the old field in Settings did,
+        // so this is what Settings meets. It touches the real Keychain, so it is not in
+        // the filtered runs.
         let service = "scriba-tests-\(UUID().uuidString)"
         defer { Keychain.forget(service: service) }
 
         #expect(Keychain.hasToken(service: service) == false)
-        #expect(Keychain.save("hf_notARealToken0123", service: service) == nil)
+        #expect(Keychain.forget(service: service) == nil)       // nothing there is no problem
+
+        let made = Keychain.run(input: "add-generic-password -U -s \"\(service)\" "
+                                + "-a \"ada\" -w \"hf_notARealToken0123\"\n")
+        #expect(made?.status == 0)
         #expect(Keychain.hasToken(service: service))
 
-        let read = Process()
-        read.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        read.arguments = ["find-generic-password", "-s", service, "-w"]
-        let pipe = Pipe()
-        read.standardOutput = pipe
-        try read.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        read.waitUntilExit()
-        let value = String(data: data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        #expect(value == "hf_notARealToken0123")
-    }
-
-    @Test("an empty token is refused rather than stored")
-    func refusesEmpty() {
-        let service = "scriba-tests-\(UUID().uuidString)"
-        defer { Keychain.forget(service: service) }
-        #expect(Keychain.save("   ", service: service) != nil)
+        #expect(Keychain.forget(service: service) == nil)
         #expect(Keychain.hasToken(service: service) == false)
     }
 }

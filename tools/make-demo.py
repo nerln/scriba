@@ -69,19 +69,32 @@ SCRIPT: list[tuple[str, str]] = [
     ("Dana", "Fix it now. Same for anything else that fails silently."),
 ]
 
-# A second, shorter recording with the same two people. One conversation shows
-# transcription; two show the part that is actually hard, which is a tool
-# recognising a voice it has heard before without being told twice.
+# A second recording with the same two people, a week later. One conversation shows
+# transcription; two show the part that is actually hard, which is a tool recognising
+# a voice it has heard before without being told twice.
+#
+# Each of them speaks for more than half a minute. The app warns about a voice with
+# less than 25 seconds, rightly, and a two-word question between two long sentences is
+# the hardest thing for a diarizer: the first version of this had both, and its
+# screenshot showed one person's question in the other's line.
 FOLLOW_UP: list[tuple[str, str]] = [
-    ("Ray",  "Quick one. The retry is in, and I ran the backfill again from a clean "
-             "table to make sure it lands in the same place twice."),
-    ("Dana", "Does it?"),
-    ("Ray",  "To the row. Same counts, same flags, and the second run took nineteen "
-             "minutes instead of four days because nothing had to be inferred."),
-    ("Dana", "Good. Put the nineteen minutes in the ticket, because the next person "
-             "who reads it will assume this is a four day job and plan around that."),
-    ("Ray",  "Will do. The table comment is written as well."),
-    ("Dana", "Then we are done. Thanks for staying on it."),
+    ("Ray",  "Quick follow up on the backfill. The retry is in, and I ran the whole job "
+             "again from a clean table, to make sure it lands in the same place twice."),
+    ("Dana", "Good, that was the part that worried me. Tell me what you compared, because "
+             "matching row counts on their own would not convince me."),
+    ("Ray",  "Counts, flags, and a checksum on every column that matters. All of them agree. "
+             "The second run took nineteen minutes instead of four days, because nothing had "
+             "to be inferred this time."),
+    ("Dana", "Put the nineteen minutes in the ticket, please. The next person who reads it "
+             "will assume this is a four day job, and they will plan their week around that."),
+    ("Ray",  "I will add it today. The table comment is written as well, and it says which "
+             "rows are approximate and why, so nobody has to find this conversation to know."),
+    ("Dana", "Then there is one thing left for me. I would like the daily chart to stay "
+             "hidden until the source exports are checked, even if somebody asks for it early."),
+    ("Ray",  "Agreed. I will leave a note on the dashboard with your name and mine, and I "
+             "will look at the exports on Monday morning, before the review."),
+    ("Dana", "Perfect. If the exports are clean we publish on Tuesday, and if they are not we "
+             "say so in the review and give a new date. Thanks for staying on it."),
 ]
 
 

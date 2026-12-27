@@ -30,7 +30,7 @@ import numpy as np
 from .audio import is_audio
 from .config import Settings
 from .pipeline import Job
-from .voices import cosine, l2norm
+from .voices import cosine, l2norm, name_key
 
 
 @dataclass
@@ -42,6 +42,10 @@ class Sample:
     speech_seconds: float
     longest_start: float
     longest_end: float
+    # Which voice of which job this is (voices.print_origin), and the name a person has
+    # given it there, if any.
+    origin: dict[str, str] | None = None
+    named: str = ""
 
 
 @dataclass
@@ -104,9 +108,12 @@ def scan(
     for n, path in enumerate(files, 1):
         try:
             job = Job(path, s, report=lambda m: None)
+            job._refuse_if_running()
             job._drop_stale_cache()
-            job.prepare_audio()
-            dia = job.diarize()
+            dia = job.finished_voices()
+            if dia is None:
+                job.prepare_audio()
+                dia = job.diarize()
         except Exception as exc:
             report(f"  [{n}/{len(files)}] {path.name}: skipped ({exc})")
             continue
@@ -122,6 +129,7 @@ def scan(
                 speech_seconds=speech.get(label, 0.0),
                 longest_start=longest[0].start if longest else 0.0,
                 longest_end=longest[0].end if longest else 0.0,
+                origin=job.origin_of(label), named=job.name_given(label),
             ))
             kept += 1
         report(f"  [{n}/{len(files)}] {path.name}: {len(dia.speakers())} voices, {kept} usable")
@@ -254,3 +262,40 @@ def cluster(samples: list[Sample], threshold: float) -> list[Cluster]:
     # that talks for an hour in one.
     return sorted(groups.values(),
                   key=lambda c: (len(c.files), c.speech_seconds), reverse=True)
+
+
+def to_enroll(group: Cluster, name: str, *, min_speech: float) -> tuple[
+        list[Sample], list[tuple[Sample, str]]]:
+    """Which samples of a group may be filed under `name`, and why the others may not.
+
+    A group is built by chaining, and two people of one recording can end up in it, each
+    through somebody else's voice in another file. Looking at such a group is harmless;
+    filing it made the two of them one person for good. A recording has one voice at most
+    for a person, the one nearest the middle of the group.
+    """
+    kept: list[Sample] = []
+    out: list[tuple[Sample, str]] = []
+    usable: list[Sample] = []
+    for s in group.samples:
+        if s.named and name_key(s.named) != name_key(name):
+            out.append((s, f"you named this voice {s.named}"))
+        elif s.speech_seconds < min_speech:
+            out.append((s, f"{s.speech_seconds:.0f}s of speech is too little to recognise "
+                           "anybody by"))
+        else:
+            usable.append(s)
+    if not usable:
+        return [], out
+    middle = Cluster(usable).centroid()
+    nearest: dict[Path, tuple[float, Sample]] = {}
+    for s in usable:
+        near = float(cosine(s.embedding, middle[None, :]).reshape(-1)[0])
+        if s.file not in nearest or near > nearest[s.file][0]:
+            nearest[s.file] = (near, s)
+    for s in usable:
+        first = nearest[s.file][1]
+        if s is first:
+            kept.append(s)
+        else:
+            out.append((s, f"{first.label} of the same recording is closer to the others"))
+    return kept, out

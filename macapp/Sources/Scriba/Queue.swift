@@ -36,6 +36,7 @@ struct Queue: Equatable {
 
     /// The files in it, spelled the way the engine spells them.
     var paths: Set<String> { Set(items.map(\.path)) }
+    var failedPaths: Set<String> { Set(failed.map(\.path)) }
 
     func index(of id: UUID) -> Int? { items.firstIndex { $0.id == id } }
     func item(_ id: UUID) -> QueueItem? { items.first { $0.id == id } }
@@ -63,9 +64,15 @@ struct Queue: Equatable {
 
     /// The label of the button that starts everything, or nil when there is
     /// nothing to start.
+    ///
+    /// With nothing waiting it offers the ones that failed. When the cause was the
+    /// same for all of them (a disk with the models unplugged, a wrong path), each
+    /// row had to be opened and pressed on its own once it was fixed.
     var startTitle: String? {
         switch waiting.count {
-        case 0: return nil
+        case 0:
+            guard running == nil, !failed.isEmpty else { return nil }
+            return failed.count == 1 ? "Try it again" : "Try the \(failed.count) again"
         case 1: return "Transcribe this one"
         default: return "Transcribe all \(waiting.count)"
         }
@@ -135,9 +142,10 @@ struct Queue: Equatable {
     mutating func add(_ found: [(url: URL, collection: String)],
                       language: String = "auto", speakers: Int = 0,
                       alreadyFinished: Set<String> = []) -> [QueueItem] {
-        let known = paths
+        // Two folders added together, one inside the other, both hold the same files.
+        var known = paths
         var added: [QueueItem] = []
-        for entry in found where !known.contains(canonicalPath(entry.url.path)) {
+        for entry in found where known.insert(canonicalPath(entry.url.path)).inserted {
             var item = QueueItem(url: entry.url, collection: entry.collection)
             item.language = language
             item.speakers = speakers
@@ -147,6 +155,27 @@ struct Queue: Equatable {
         }
         items.append(contentsOf: added)
         return added
+    }
+
+    /// Put back on these rows what was picked by hand for their recordings before.
+    ///
+    /// The engine takes a row at its word, so a row that came back saying "Detect
+    /// automatically" over a recording somebody had said is Spanish would lose
+    /// that. A row that already says something is left as it is.
+    mutating func takeChoices(_ ids: [UUID], from jobs: [JobSummary]) {
+        let known = Dictionary(jobs.map { ($0.path, $0) },
+                               uniquingKeysWith: { first, _ in first })
+        guard !known.isEmpty else { return }
+        for id in ids {
+            guard let i = index(of: id), items[i].state == .waiting,
+                  let job = known[items[i].path] else { continue }
+            if items[i].language == "auto", let language = job.chosenLanguage, !language.isEmpty {
+                items[i].language = language
+            }
+            if items[i].speakers == 0, let people = job.chosenSpeakers, people > 0 {
+                items[i].speakers = people
+            }
+        }
     }
 
     mutating func mark(_ id: UUID, _ state: QueueItem.State) {
@@ -179,15 +208,30 @@ struct Queue: Equatable {
     ///
     /// The exception is a row added over a finished job: dropping such a file is
     /// how you ask for it again, and that job is the one it means to replace.
+    ///
+    /// A failed row is stale in the same way. Started here while a terminal had the
+    /// recording, it was refused, marked failed and stayed, over the transcript the
+    /// other run then wrote. `overtaken` is what takes those out: a job running
+    /// elsewhere, or finished with nothing wrong. A job that has a document and
+    /// failed since is not in it, so the row keeps the reason.
     /// Returns the ids taken out, so the caller can fix the selection.
     @discardableResult
-    mutating func reconcile(settled: Set<String>) -> [UUID] {
-        let stale = items.filter {
-            $0.state == .waiting && !$0.askedAgain && settled.contains($0.path)
+    mutating func reconcile(settled: Set<String>, overtaken: Set<String> = []) -> [UUID] {
+        let stale = items.filter { item in
+            guard !item.askedAgain else { return false }
+            if item.state == .waiting { return settled.contains(item.path) }
+            return item.state.isFailed && overtaken.contains(item.path)
         }
         let ids = Set(stale.map(\.id))
         items.removeAll { ids.contains($0.id) }
         return stale.map(\.id)
+    }
+
+    /// The ones that failed go back to waiting, to be tried again together.
+    mutating func retryFailed() {
+        for i in items.indices where items[i].state.isFailed {
+            items[i].state = .waiting
+        }
     }
 
     /// Everything that was running goes back to waiting: a Stop is not a failure.
@@ -211,7 +255,11 @@ struct Queue: Equatable {
     /// that fails (audio.py, `placeholder`); this leaves the decision there.
     static func note(for url: URL) -> QueueItem.Note? {
         var st = stat()
-        guard stat(url.path, &st) == 0 else { return nil }
+        guard stat(url.path, &st) == 0 else {
+            guard let disk = missingDisk(of: url.path) else { return nil }
+            return QueueItem.Note(text: "It is on \(disk), and that disk is not connected. "
+                + "Connect it before starting this one.", isWarning: true)
+        }
         let datalessFlag: UInt32 = 0x4000_0000  // SF_DATALESS
         if st.st_flags & datalessFlag != 0 || (st.st_size > 0 && st.st_blocks == 0) {
             return QueueItem.Note(text: "The contents are held by a cloud service and are not on "
@@ -226,37 +274,81 @@ struct Queue: Equatable {
         return nil
     }
 
+    /// The disk this path is on, when it is an external one that is not connected.
+    /// A file there is not gone, it is away.
+    static func missingDisk(of path: String,
+                            exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> String? {
+        // A folder in the home can be a link to one, so where it leads counts too.
+        for spelled in [path, canonicalPath(path)] {
+            let parts = spelled.split(separator: "/", omittingEmptySubsequences: true)
+            guard parts.count > 2, parts[0] == "Volumes" else { continue }
+            return exists("/Volumes/\(parts[1])") ? nil : String(parts[1])
+        }
+        return nil
+    }
+
+    /// Look again at the rows whose file was not there: the disk may have been
+    /// connected since. Returns the ones that have it now, to be measured.
+    mutating func refreshMissing() -> [QueueItem] {
+        var back: [QueueItem] = []
+        for i in items.indices where items[i].isAway {
+            let there = FileManager.default.fileExists(atPath: items[i].url.path)
+            guard there else { continue }
+            items[i].isBack()
+            items[i].note = items[i].said ?? Self.note(for: items[i].url)
+            back.append(items[i])
+        }
+        return back
+    }
+
     // MARK: - surviving a quit
 
     /// What is worth writing down: the waiting rows and the running one, which
-    /// comes back as waiting because quitting killed its run. Finished rows are
-    /// about to leave and failed rows carry a reason that will not be true
-    /// tomorrow.
+    /// comes back as waiting because quitting killed its run, and the failed ones
+    /// with their reason. Left out, forty recordings that had failed for one cause
+    /// were gone at the next launch. Finished rows are about to leave.
     struct Saved: Codable, Equatable {
         let path: String
         var collection: String = ""
         var language: String = "auto"
         var speakers: Int = 0
-        /// Optional so that a queue saved before this existed still reads.
+        /// Optional so that a queue saved before these existed still reads.
         var askedAgain: Bool?
+        var failed: String?
+        var said: QueueItem.Note?
     }
 
     var saved: [Saved] {
-        items.filter { $0.state == .waiting || $0.state == .running }
-            .map { Saved(path: $0.url.path, collection: $0.collection,
-                         language: $0.language, speakers: $0.speakers,
-                         askedAgain: $0.askedAgain ? true : nil) }
+        items.filter { $0.state != .finished }.map { item -> Saved in
+            var saved = Saved(path: item.url.path, collection: item.collection,
+                              language: item.language, speakers: item.speakers,
+                              askedAgain: item.askedAgain ? true : nil, said: item.said)
+            if case .failed(let why) = item.state { saved.failed = why }
+            return saved
+        }
     }
 
-    /// The rows to put back, skipping files that are no longer there.
+    /// The rows to put back, skipping files that are no longer there. A file on a
+    /// disk that is not connected is still there: ten recordings queued from one
+    /// were dropped, and the saved list with them, because the app was opened
+    /// before the disk was plugged in.
     static func restore(_ saved: [Saved],
                         exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> Queue {
         var queue = Queue()
-        for entry in saved where exists(entry.path) {
+        for entry in saved {
+            let there = exists(entry.path)
+            guard there || missingDisk(of: entry.path, exists: exists) != nil else { continue }
             let url = URL(fileURLWithPath: entry.path)
-            queue.add([(url: url, collection: entry.collection)],
-                      language: entry.language, speakers: entry.speakers,
-                      alreadyFinished: entry.askedAgain == true ? [canonicalPath(entry.path)] : [])
+            let added = queue.add([(url: url, collection: entry.collection)],
+                                  language: entry.language, speakers: entry.speakers,
+                                  alreadyFinished: entry.askedAgain == true
+                                      ? [canonicalPath(entry.path)] : [])
+            guard let id = added.first?.id, let i = queue.index(of: id) else { continue }
+            queue.items[i].isAway = !there
+            queue.items[i].said = entry.said
+            // That its disk is not connected comes first, for as long as it is not.
+            if there, let said = entry.said { queue.items[i].note = said }
+            if let why = entry.failed { queue.items[i].state = .failed(why) }
         }
         return queue
     }

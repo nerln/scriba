@@ -22,12 +22,13 @@ identical for two rounds.
 from __future__ import annotations
 
 import time
-from dataclasses import asdict
 from pathlib import Path
 from typing import Callable
 
+from . import pipeline
 from .audio import is_audio
 from .config import DATA_DIR, Settings
+from .jobs import has_documents, read_state
 from .pipeline import Job
 
 DONE_MARK = ".scriba-done"
@@ -97,6 +98,28 @@ def ledger_for(folder: Path) -> Path:
     return outside
 
 
+def already_done(path: Path) -> bool:
+    """Whether scriba has transcribed this very recording, whoever asked it to.
+
+    The ledger knows what a watcher did. A recording transcribed by the app or by
+    `scriba run` was not in it, and was handed over as new: harmless while the cache
+    answered, and a second transcription nobody asked for from the day a new version
+    decodes in another way. Looks without making a job folder.
+
+    A job from before the audio was fingerprinted says nothing about which audio it
+    was. Its documents are about this recording if they are newer than it.
+    """
+    source = pipeline.as_on_disk(Path(path).expanduser().resolve())
+    job_dir = pipeline.JOBS_DIR / pipeline.job_slug(source)
+    if not has_documents(job_dir):
+        return False
+    recorded = read_state(job_dir).get("source_fingerprint")
+    if recorded:
+        return recorded == pipeline.source_fingerprint(source)
+    return source.stat().st_mtime <= max(
+        p.stat().st_mtime for p in (job_dir / "output").iterdir())
+
+
 def watch(
     folder: Path,
     settings: Settings | None = None,
@@ -143,6 +166,7 @@ def watch(
 
     while True:
         try:
+            elsewhere = 0
             for path in sorted(folder.iterdir()):
                 try:
                     if not path.is_file() or not is_audio(path):
@@ -150,6 +174,11 @@ def watch(
                     if path.name in processed:
                         continue
                     size = path.stat().st_size
+                    if already_done(path):
+                        processed.add(path.name)
+                        elsewhere += 1
+                        (done_dir / path.name).touch()
+                        continue
                 except OSError:
                     # Moved, renamed or evicted by iCloud between the listing and
                     # here. It used to take the watcher down with it, and a watcher
@@ -183,6 +212,9 @@ def watch(
                 finally:
                     seen.pop(path, None)
 
+            if elsewhere:
+                report(f"{elsewhere} already transcribed by the app or by `scriba run`: "
+                       "added to the list of what is done")
             time.sleep(interval)
         except KeyboardInterrupt:
             report("\nstopping.")

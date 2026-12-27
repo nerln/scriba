@@ -16,6 +16,7 @@ The three modules under test:
 from __future__ import annotations
 
 import math
+import unicodedata
 from types import SimpleNamespace
 
 import numpy as np
@@ -535,6 +536,29 @@ def test_cluster_chaining_can_still_gather_two_speakers_of_one_file(tmp_path):
     assert len(groups[0].samples) == 3
 
 
+def test_what_a_group_files_is_one_voice_for_each_recording(tmp_path):
+    """The group above is fine to look at. Filed whole, two people became one."""
+    group = Cluster([sample(tmp_path, "room.m4a", "SPEAKER_00", 0),
+                     sample(tmp_path, "room.m4a", "SPEAKER_01", 40),
+                     sample(tmp_path, "other.m4a", "SPEAKER_00", 10)])
+
+    kept, left = recurring.to_enroll(group, "Ada", min_speech=8.0)
+
+    assert [(s.file.name, s.label) for s in kept] == [
+        ("room.m4a", "SPEAKER_00"), ("other.m4a", "SPEAKER_00")]
+    assert [(s.label, "closer" in why) for s, why in left] == [("SPEAKER_01", True)]
+
+
+def test_a_group_does_not_file_a_voice_named_otherwise_or_heard_too_little(tmp_path):
+    rafiq = sample(tmp_path, "a.m4a", "SPEAKER_00", 0)
+    rafiq.named = "Rafiq"
+    group = Cluster([rafiq, sample(tmp_path, "b.m4a", "SPEAKER_00", 5, speech=3.0),
+                     sample(tmp_path, "c.m4a", "SPEAKER_00", 5)])
+    kept, left = recurring.to_enroll(group, "Ada", min_speech=8.0)
+    assert [s.file.name for s in kept] == ["c.m4a"]
+    assert ["Rafiq" in why or "too little" in why for _, why in left] == [True, True]
+
+
 # --------------------------------------------------------------------------- #
 # recurring.Cluster
 # --------------------------------------------------------------------------- #
@@ -694,6 +718,17 @@ def test_cues_spanish_patterns():
     turns = [a_turn("S", 0.0, 4.0, "Hola Ludovica, soy Tazio y empiezo yo.")]
     cues = naming.extract_cues(turns, "es")
     assert len(cues["S"]) == 1
+
+
+@pytest.mark.parametrize("language,text", [
+    ("es", "Hola, me llamo \u00c1lvaro y empiezo yo."),
+    ("it", "Buongiorno, mi chiamo \u00c8lia."),
+    ("en", "Hello, my name is \u00c9mile."),
+    ("es", "Hola, me llamo A\u0301lvaro y empiezo yo."),
+])
+def test_cues_find_a_name_that_starts_with_an_accent(language, text):
+    cues = naming.extract_cues([a_turn("S", 0.0, 4.0, text)], language)
+    assert cues == {"S": [unicodedata.normalize("NFC", text)]}
 
 
 def test_cues_unknown_language_falls_back_to_english():
@@ -1093,13 +1128,19 @@ def test_apply_names_lets_the_human_decision_win():
         "SPEAKER_00": "Ottavia"}
 
 
-def test_apply_names_drops_empty_manual_entries():
-    """An empty box in the naming form means "I do not know", and must not erase a
-    name the registry was certain about."""
-    profiles = [naming.SpeakerProfile("SPEAKER_00", 10.0, 2, 0.0,
-                                      registry_name="Marilena")]
+def test_apply_names_takes_an_empty_name_as_not_this_person():
+    """This used to pin the opposite: an empty entry gave the voice back to the registry.
+
+    An emptied field is the only way a person has to say that a recognised name is wrong,
+    and the same name came straight back. Somebody who did not know whose voice it was had
+    no way to take a stranger's words out from under Marilena's name.
+    """
+    profiles = [
+        naming.SpeakerProfile("SPEAKER_00", 10.0, 2, 0.0, registry_name="Marilena"),
+        naming.SpeakerProfile("SPEAKER_01", 9.0, 2, 0.0, registry_name="Ottavia"),
+    ]
     assert naming.apply_names({"SPEAKER_00": "", "SPEAKER_01": None}, profiles) == {
-        "SPEAKER_00": "Marilena"}
+        "SPEAKER_01": "Ottavia"}
 
 
 def test_apply_names_keeps_a_manual_name_for_a_label_that_is_not_in_this_run():

@@ -84,8 +84,8 @@ struct PipeReadingTests {
 
     @Test("a missing token prints both markers on one line and both come out")
     func tokenMarkerInsideTheErrorLine() {
-        let line = "[scriba:error] \(Engine.errNoToken) Add a Hugging Face token in Settings."
-        #expect(Engine.failureReason(inLine: line) == "Add a Hugging Face token in Settings.")
+        let line = "[scriba:error] \(Engine.errNoToken) The token for this model is missing."
+        #expect(Engine.failureReason(inLine: line) == "The token for this model is missing.")
     }
 
     @Test("a marker that is not at the start of the line is still found")
@@ -226,52 +226,17 @@ struct RemovalMessageTests {
     }
 }
 
-/// What is told to `security -i`, and the machinery that tells it. The commands
-/// are built by pure functions so they can be read here; none of these runs one.
-/// What does run is the plumbing, against tools that touch nothing.
+/// What is told to `security -i`, and the machinery that tells it. The command is
+/// built by a pure function so it can be read here; none of these runs it. What does
+/// run is the plumbing, against tools that touch nothing.
 struct KeychainCommandTests {
-    static let token = "hf_AdaLakeTrip0123456789abcdefABCDEF"
-
-    // MARK: the token
-
-    @Test("a Hugging Face token is accepted: hf_ and then letters and digits")
-    func acceptsATokenShapedLikeOne() {
-        #expect(Keychain.tokenProblem(Self.token) == nil)
-        #expect(Keychain.tokenProblem("hf_0") == nil)
-    }
-
-    @Test("anything else is refused with a message, and the message never repeats the token")
-    func refusesWhatWouldBreakTheLine() {
-        let bad = ["", "abc123", "hf_", "HF_abc", "hf_ab cd", "hf_ab\"cd", "hf_ab\\cd",
-                   "hf_ab'cd", "hf_ab;rm", "hf_ab\ncd", "hf_ab\tcd", "hf_ab-cd", "hf_ab_cd",
-                   "hf_Zoë", "hf_ab$(x)", "hf_ab`x`", " hf_abc", "hf_abc "]
-        for token in bad {
-            let message = Keychain.tokenProblem(token)
-            #expect(message != nil, "accepted \(token.debugDescription)")
-            if let message, token.count > 3 { #expect(!message.contains(token)) }
-        }
-    }
 
     // MARK: the command text
-
-    @Test("the add command is the one `scriba token` makes, on one line, in quotes")
-    func addCommandText() {
-        let line = Keychain.addCommand(token: Self.token, service: "scriba-hf-token", account: "ada")
-        #expect(line == "add-generic-password -U -s \"scriba-hf-token\" -a \"ada\" "
-                      + "-w \"\(Self.token)\"\n")
-    }
 
     @Test("the delete command names the service and nothing else")
     func deleteCommandText() {
         #expect(Keychain.deleteCommand(service: "scriba-hf-token")
                 == "delete-generic-password -s \"scriba-hf-token\"\n")
-    }
-
-    @Test("a token that is not safe gives no command at all")
-    func noCommandForABadToken() {
-        #expect(Keychain.addCommand(token: "hf_ab cd", service: "s", account: "ada") == nil)
-        #expect(Keychain.addCommand(token: "hf_abc\nadd-generic-password -w x", service: "s",
-                                    account: "ada") == nil)
     }
 
     @Test("a name with a quote or a backslash is escaped, one with a line break is refused")
@@ -280,62 +245,27 @@ struct KeychainCommandTests {
         #expect(Keychain.quoted("a\\b") == "\"a\\\\b\"")
         #expect(Keychain.quoted("ada\nbob") == nil)
         #expect(Keychain.quoted("ada\u{7}") == nil)
-        #expect(Keychain.addCommand(token: Self.token, service: "s", account: "ada\nbob") == nil)
         #expect(Keychain.deleteCommand(service: "s\r") == nil)
     }
 
-    @Test("whatever the names are, the command is a single line")
+    @Test("whatever the name is, the command is a single line")
     func singleLine() throws {
-        for account in ["ada", "Rafiq R", "o'brien", "a\"b", "a\\b"] {
-            let line = try #require(Keychain.addCommand(token: Self.token, service: "svc",
-                                                        account: account))
+        for service in ["svc", "Rafiq R", "o'brien", "a\"b", "a\\b"] {
+            let line = try #require(Keychain.deleteCommand(service: service))
             #expect(line.filter(\.isNewline).count == 1)
             #expect(line.hasSuffix("\n"))
         }
     }
 
-    @Test("the account is the login name the engine writes with")
-    func accountIsNotEmpty() {
-        #expect(!Keychain.account.isEmpty)
-    }
-
     // MARK: what the tool said
 
-    @Test("bookkeeping lines are not the reason, and the token is taken out of what is left")
+    @Test("bookkeeping lines are not the reason")
     func readingTheOutput() {
-        let output = "add-generic-password: returned 45\n"
-                   + "security: SecKeychainItemCreateFromContent: already exists \(Self.token)\n"
-        let said = Keychain.reason(in: output, removing: Self.token)
-        #expect(said == "security: SecKeychainItemCreateFromContent: already exists …")
-        #expect(Keychain.reason(in: "add-generic-password: returned 1\n") == nil)
+        let output = "delete-generic-password: returned 45\n"
+                   + "security: SecKeychainItemDelete: something odd\n"
+        #expect(Keychain.reason(in: output) == "security: SecKeychainItemDelete: something odd")
+        #expect(Keychain.reason(in: "delete-generic-password: returned 1\n") == nil)
         #expect(Keychain.reason(in: "") == nil)
-    }
-
-    @Test("a save that worked says nothing, and one that did not says why")
-    func saveProblems() {
-        let ok = Keychain.Ran(status: 0, output: "", timedOut: false)
-        #expect(Keychain.saveProblem(ok, token: Self.token) == nil)
-
-        let busy = Keychain.Ran(status: 1, output: "security: something else\n", timedOut: false)
-        let said = Keychain.saveProblem(busy, token: Self.token) ?? ""
-        #expect(said.contains("something else"))
-        #expect(!said.contains("security delete-generic-password"))
-
-        let duplicate = Keychain.Ran(status: 45,
-                                     output: "security: the item already exists \(Self.token)\n",
-                                     timedOut: false)
-        let hint = Keychain.saveProblem(duplicate, token: Self.token) ?? ""
-        #expect(hint.contains("security delete-generic-password -s scriba-hf-token"))
-        #expect(!hint.contains(Self.token))
-
-        let silent = Keychain.saveProblem(Keychain.Ran(status: 7, output: "", timedOut: false),
-                                          token: Self.token) ?? ""
-        #expect(silent.contains("status 7"))
-
-        let late = Keychain.saveProblem(Keychain.Ran(status: 15, output: "", timedOut: true),
-                                        token: Self.token) ?? ""
-        #expect(late.contains("did not answer"))
-        #expect(Keychain.saveProblem(nil, token: Self.token)?.contains("could not run") == true)
     }
 
     // MARK: the plumbing, against tools that touch nothing
@@ -349,15 +279,15 @@ struct KeychainCommandTests {
         #expect(ran.output == "line one\nline two\n")
     }
 
-    @Test("the secret is not among the arguments the child was started with")
-    func secretIsNotAnArgument() throws {
+    @Test("what is written is not among the arguments the child was started with")
+    func inputIsNotAnArgument() throws {
         // `ps` shows a process's arguments to everybody. This child prints its own.
         let ran = try #require(Keychain.run(tool: "/bin/sh",
                                             arguments: ["-c", "ps -o args= -p $$; cat >/dev/null"],
-                                            input: Self.token))
+                                            input: "a line of its own"))
         #expect(ran.status == 0)
         #expect(ran.output.contains("/bin/sh"))
-        #expect(!ran.output.contains(Self.token))
+        #expect(!ran.output.contains("a line of its own"))
         // And the default arguments of the real call are the interactive flag alone.
         #expect(Keychain.securityTool == "/usr/bin/security")
     }

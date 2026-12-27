@@ -108,25 +108,24 @@ def run_whisperx(rows: list[dict], lang: str, model_name: str) -> tuple[list[str
     """scriba's own settings, not a bare whisperX.
 
     This used to spell the options out here, which quietly measured a different
-    tool. The difference that showed it: scriba primes the decoder with a short
-    sentence in the language of the recording, and on one benchmark clip that
-    prompt is the whole ball game. Without it, large-v3 answered a 21-second
-    passage with two words and stopped; with it, all 51 words came out. A
+    tool, and then to load the model here, which left out the check for loops. A
     benchmark of a configuration nobody runs is worse than no benchmark, because
-    the number looks like it means something.
+    the number looks like it means something. So the pipeline is the one scriba
+    builds, on the device it would pick.
+
+    The clip that showed it is still worth looking at by name: 21 seconds and 51
+    words of Spanish that large-v3, asked for the words alone and with nothing in
+    front of them, answers with two words.
     """
     import whisperx
 
-    from scriba.asr import build_asr_options
+    from scriba import asr
     from scriba.config import Settings
 
-    s = Settings()
-    s.language = lang
-    s.model = model_name
-    model = whisperx.load_model(
-        model_name, device="cpu", compute_type="int8", language=lang,
-        asr_options=build_asr_options(s),
-        vad_options={"vad_onset": s.vad_onset, "vad_offset": s.vad_offset})
+    s = Settings(language=lang, model=model_name)
+    device, compute_type = asr._asr_device(s)
+    model = asr._load_whisper(s, device, compute_type, lang, asr._cpu_threads(s.threads),
+                              flash=asr._asr_flash(s, device, compute_type))
     said, t0 = [], time.perf_counter()
     for r in rows:
         audio = whisperx.load_audio(r["wav"])

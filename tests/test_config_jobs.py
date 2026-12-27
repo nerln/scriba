@@ -281,7 +281,7 @@ def test_hotwords_must_be_a_list(value):
 
 def test_hotwords_empty_or_populated_list_is_accepted():
     _settings(hotwords=[]).validate()
-    _settings(hotwords=["Buttussi", "EvalGuard"]).validate()
+    _settings(hotwords=["Quadrifoglio", "EvalGuard"]).validate()
 
 
 @pytest.mark.parametrize("value", ["cuda", "gpu", "CPU", "Auto", "", None, "metal"])
@@ -761,6 +761,7 @@ def test_inventory_reads_the_fields_it_reports(jobs_dir):
     make_job(jobs_dir, "riunione-9f3c", state={
         "source": "/Volumes/Registrazioni/riunione con Otello.m4a",
         "recorded": "2026-03-14T09:15:00+01:00",
+        "recorded_source": "file created",
         "duration": 3671.5,
         "matches": {"SPEAKER_00": "vittoria", "SPEAKER_01": "otello"},
         "names": {"SPEAKER_00": "Vittoria", "SPEAKER_01": "Otello"},
@@ -771,6 +772,7 @@ def test_inventory_reads_the_fields_it_reports(jobs_dir):
     assert row.source_name == "riunione con Otello.m4a"
     assert row.source_path == "/Volumes/Registrazioni/riunione con Otello.m4a"
     assert row.recorded == "2026-03-14"          # truncated to the date
+    assert row.recorded_source == "file created"
     assert row.duration == pytest.approx(3671.5)
     assert row.speakers == 2
     assert row.names == {"SPEAKER_00": "Vittoria", "SPEAKER_01": "Otello"}
@@ -789,7 +791,7 @@ def test_missing_state_keys_fall_back_instead_of_raising(jobs_dir):
     make_job(jobs_dir, "parziale-0011", state={"recorded": None, "duration": None,
                                                "matches": None, "names": None})
     row = jobs_mod.inventory()[0]
-    assert row.recorded == ""
+    assert row.recorded == "" and row.recorded_source == ""
     assert row.duration == 0.0
     assert row.speakers == 0
     assert row.names == {}

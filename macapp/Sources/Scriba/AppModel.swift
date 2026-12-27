@@ -112,10 +112,10 @@ final class AppModel: ObservableObject {
     /// first one if nothing is selected.
     let selectFirst = PassthroughSubject<Void, Never>()
 
-    /// A recording ended without anybody pressing Stop: the microphone went away
-    /// and could not be started again. The id is the row the kept recording
-    /// became, or nil when there was too little to keep. The window leaves the
-    /// recording pane, which has nothing left to show.
+    /// A recording ended, by itself or because somebody pressed Stop, here or in the
+    /// menu. The id is the row the kept recording became, or nil when there was too
+    /// little to keep. The window leaves the recording pane, which has nothing left
+    /// to show.
     let recordingEnded = PassthroughSubject<UUID?, Never>()
 
     /// The last four are the real ones unless a test puts something in their
@@ -134,7 +134,7 @@ final class AppModel: ObservableObject {
         self.dismissed = Dismissed.load(from: defaults)
         restoreQueue()
 
-        // Awake while there is work, however the work ends. Both publishers say
+        // Awake while there is work, whichever way it ends. Both publishers say
         // the new value as they change, so this reads what they emit and not the
         // property they are about to set. Following the state rather than the
         // calls that start and stop is what lets a run that fails, is stopped, or
@@ -148,6 +148,21 @@ final class AppModel: ObservableObject {
         self.recorder.stoppedItself
             .sink { [weak self] url in self?.recorderStoppedItself(url) }
             .store(in: &watching)
+        self.recorder.partClosed
+            .sink { [weak self] url in self?.keepPart(url) }
+            .store(in: &watching)
+        // Without its name, which is often the name of a person.
+        self.recorder.microphoneChanged
+            .sink { [weak self] _ in
+                self?.tellUnlessJustTold("The recording goes on with another microphone.")
+            }
+            .store(in: &watching)
+        // The words, not the alarm: the minutes left change and are not news.
+        self.recorder.$alarm
+            .map { $0?.notice }
+            .removeDuplicates()
+            .sink { [weak self] text in self?.tellAlarm(text) }
+            .store(in: &watching)
     }
 
     /// The app is leaving. The process ending would drop the assertion anyway;
@@ -159,36 +174,164 @@ final class AppModel: ObservableObject {
     /// Re-read the list, then look in the inbox for recordings nobody has
     /// dealt with and put them in the queue, as waiting. Nothing starts.
     func lookAround() {
+        if queue.items.contains(where: \.isAway) {
+            for item in queue.refreshMissing() { measure(item.id, item.url) }
+        }
         Task {
             await store.reloadAndWait()
             adoptInbox()
+            await findOrphans()
         }
     }
 
-    private func adoptInbox() {
-        let known = Set(store.jobs.map { canonicalPath($0.sourcePath) })
+    /// Rows added by hand before the job list had been read once, which takes a few
+    /// seconds at launch. Whether their recording already had a document, and what
+    /// was picked for it, could not be known then.
+    private var addedUnread: Set<UUID> = []
+
+    /// Settle that for the rows added too early, now that the list is here. Without
+    /// it, a finished recording dropped just after launch to be done again was taken
+    /// for a stale row and disappeared.
+    private func settleEarlyRows() {
+        guard store.hasRead, !addedUnread.isEmpty else { return }
+        let finished = Set(store.jobs.filter(\.isFinished).map { $0.path })
+        for id in addedUnread {
+            guard let i = queue.index(of: id), finished.contains(queue.items[i].path) else { continue }
+            queue.items[i].askedAgain = true
+        }
+        queue.takeChoices(Array(addedUnread), from: store.jobs)
+        addedUnread = []
+    }
+
+    // MARK: recordings in no list
+
+    /// Recordings on disk that are in no list, waiting for the person to say what
+    /// to do with them.
+    @Published private(set) var orphans: [Orphans.Found] = []
+    private var lookedForOrphans = false
+
+    /// The sentence over them.
+    var orphanOffer: String {
+        let left = Set(recorder.leftOpen.map { canonicalPath($0.path) })
+        return Orphans.offer(orphans, cutShort: orphans.contains {
+            left.contains(canonicalPath($0.url.path))
+        })
+    }
+
+    /// Look for them, once for each launch, after the list of jobs has been read.
+    func findOrphans() async {
+        guard !lookedForOrphans else { return }
+        // Without the list of jobs every recording already transcribed looks
+        // forgotten. Then only the ones cut short are offered, which are certain,
+        // and the rest is looked for again when the list can be read.
+        let listed = store.problem == nil
+        lookedForOrphans = listed
+        let known = queue.paths.union(store.jobs.map { $0.path })
+        let settled = Orphans.settled(in: defaults)
+        let folders = recorder.everyFolder
+        let left = Set(recorder.leftOpen.map { canonicalPath($0.path) })
+        let found = await Task.detached(priority: .utility) {
+            Orphans.find(in: folders, known: known, settled: settled)
+        }.value
+        // A recording can have been stopped and queued while the folder was read.
+        let queued = queue.paths
+        orphans = found.filter {
+            let path = canonicalPath($0.url.path)
+            return !queued.contains(path) && (listed || left.contains(path))
+        }
+    }
+
+    /// Put them in the queue, as waiting. Nothing starts.
+    func takeOrphansBack() async {
+        let found = orphans
+        orphans = []
+        await Task.detached(priority: .userInitiated) {
+            for one in found { WavFile.finishHeader(of: one.url) }
+        }.value
+        enqueue(found.map { (url: $0.url, collection: "") }, language: language)
+        for one in found {
+            let path = canonicalPath(one.url.path)
+            guard let i = queue.items.firstIndex(where: { $0.path == path }) else { continue }
+            queue.items[i].say("Found in the recordings folder, in no list. If Scriba closed "
+                               + "while it was recording, the last second may be missing.")
+        }
+        // Last. A quit in the middle must leave them to be offered again, not settled
+        // and in no list.
+        Orphans.settle(found.map(\.url.path), in: defaults)
+    }
+
+    /// Leave them where they are and do not ask again. The files stay.
+    func leaveOrphans() {
+        Orphans.settle(orphans.map(\.url.path), in: defaults)
+        orphans = []
+    }
+
+    /// Somebody took this recording out of the lists on purpose: it is not to be
+    /// offered at the next launch as if it had been lost. False if it was not made
+    /// here.
+    @discardableResult
+    func leaveOut(_ path: String) -> Bool {
+        let folder = canonicalPath(URL(fileURLWithPath: path).deletingLastPathComponent().path)
+        guard recorder.everyFolder.contains(where: { canonicalPath($0.path) == folder })
+        else { return false }
+        Orphans.settle([path], in: defaults)
+        return true
+    }
+
+    private var lookingAgain = false
+
+    /// Look at the inbox once more in a moment: a file was still being copied in.
+    private func lookAgainSoon(at folder: URL) {
+        guard !lookingAgain else { return }
+        lookingAgain = true
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard let self else { return }
+            self.lookingAgain = false
+            self.adoptInbox(from: folder)
+        }
+    }
+
+    @discardableResult
+    func adoptInbox(from folder: URL = Inbox.folder) -> Task<Void, Never> {
+        // The list could not be read, so nobody knows which recordings are done.
+        // Every one in the inbox used to be offered again, as new.
+        guard store.problem == nil else { return Task {} }
+        settleEarlyRows()
+        let known = Set(store.jobs.map { $0.path })
         // What takes a waiting row out is a job that finished, or one another
         // run is on right now. A stopped run leaves a folder too, and counting
         // it made Stop throw the recording out of the queue at the next look
         // at the inbox, into "Not finished".
         let settled = Set(store.jobs.filter { $0.isFinished || $0.isRunningElsewhere }
-                                    .map { canonicalPath($0.sourcePath) })
-        let folder = Inbox.folder
-        Task.detached(priority: .utility) {
+                                    .map { $0.path })
+        let overtaken = Set(store.jobs.filter {
+            $0.isRunningElsewhere || ($0.isFinished && $0.failed.isEmpty)
+        }.map { $0.path })
+        return Task.detached(priority: .utility) {
+            let there = FileManager.default.fileExists(atPath: folder.path)
             let present = Inbox.contents(in: folder)
+            let arriving = Set(present.filter { Inbox.isStillArriving($0.url) }
+                                      .map { canonicalPath($0.url.path) })
             await MainActor.run {
                 // A file gone from the inbox has nothing left to be dismissed
                 // from; forgetting it keeps the list short and lets a recording
-                // copied in a second time be offered a second time.
-                Dismissed.prune(keeping: Set(present.map { canonicalPath($0.url.path) }),
-                                in: self.defaults)
-                self.dismissed = Dismissed.load(from: self.defaults)
+                // copied in a second time be offered a second time. Not when the
+                // folder itself is away, on a disk that is not connected: one look
+                // then forgot every memo that had been swiped away.
+                if there {
+                    Dismissed.prune(keeping: Set(present.map { canonicalPath($0.url.path) }),
+                                    in: self.defaults)
+                    self.dismissed = Dismissed.load(from: self.defaults)
+                }
                 // Rows the engine reached by another road are no longer waiting
                 // on this window: the job list has them now, running or done.
-                self.queue.reconcile(settled: settled)
-                self.enqueue(Inbox.waiting(among: present, known: known,
-                                           dismissed: self.dismissed),
+                self.queue.reconcile(settled: settled, overtaken: overtaken)
+                let waiting = Inbox.waiting(among: present, known: known,
+                                            dismissed: self.dismissed)
+                self.enqueue(waiting.filter { !arriving.contains(canonicalPath($0.url.path)) },
                              select: false)
+                if !arriving.isEmpty { self.lookAgainSoon(at: folder) }
             }
         }
     }
@@ -201,11 +344,26 @@ final class AppModel: ObservableObject {
 
     /// Take a row out of the queue. An inbox recording is also remembered as
     /// dismissed, or it would be back on the next look at the inbox.
-    func dismiss(_ item: QueueItem) {
-        guard item.state != .running else { return }
+    ///
+    /// Returns the folder of a recording made here, for the window to say: the row was
+    /// the only thing that told where it is, and the folder is a hidden one.
+    @discardableResult
+    func dismiss(_ item: QueueItem) -> String? {
+        guard item.state != .running else { return nil }
         queue.remove(item.id)
         upNext.removeAll { $0 == item.id }
         if item.collection == Inbox.collection { remember(dismissed: item.path) }
+        return leaveOut(item.path) ? Recorder.shown(item.url.deletingLastPathComponent()) : nil
+    }
+
+    /// Take that back: the row where it was, with what was chosen for it, and nothing
+    /// written down any more that says the recording is not wanted.
+    func putBack(_ item: QueueItem, at place: Int) {
+        guard !queue.paths.contains(item.path) else { return }
+        Dismissed.remove(item.path, from: defaults)
+        dismissed.remove(item.path)
+        Orphans.unsettle(item.path, in: defaults)
+        queue.items.insert(item, at: min(place, queue.items.count))
     }
 
     // MARK: - surviving a quit
@@ -282,9 +440,11 @@ final class AppModel: ObservableObject {
     /// The queued recordings that are new, in the order they were found.
     func enqueue(_ found: [(url: URL, collection: String)],
                  language: String = "auto", select: Bool = true) {
-        let finished = Set(store.jobs.filter(\.isFinished).map { canonicalPath($0.sourcePath) })
+        let finished = Set(store.jobs.filter(\.isFinished).map { $0.path })
         let added = queue.add(found, language: language, alreadyFinished: finished)
         guard !added.isEmpty else { return }
+        queue.takeChoices(added.map(\.id), from: store.jobs)
+        if !store.hasRead { addedUnread.formUnion(added.map(\.id)) }
         // Read the durations afterwards and one at a time. Doing it inside the
         // add opened every container before the list had drawn once.
         for item in added { measure(item.id, item.url) }
@@ -303,11 +463,39 @@ final class AppModel: ObservableObject {
 
     // MARK: - recording
 
+    /// The two things that can be asked of the microphone. A button or a menu item
+    /// sends the one its title says. There used to be a single command that did
+    /// whichever applied, under the title "Record a conversation" in the menu, and
+    /// choosing it to make sure a recording was on stopped it.
+    enum RecordCommand { case start, stop }
+
+    /// When either was last asked for, whether or not it did anything.
+    private var lastPress = -Double.infinity
+
+    /// Whether a press counts. A second one right after the first does not: a
+    /// double click on Record started the recording and stopped it again, because
+    /// by the second click the same button said Stop. Every press moves the time
+    /// on, so holding it down is one press, for as long as it is held.
+    func accepts(_ command: RecordCommand,
+                 at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        let early = now - lastPress < max(1, NSEvent.doubleClickInterval)
+        lastPress = now
+        guard !early else { return false }
+        switch command {
+        case .start: return !recorder.isRecording && !recorder.isStarting
+        case .stop: return recorder.isRecording
+        }
+    }
+
     /// Start the microphone, and say so if it would not start. Permission denied
     /// and no input device both end with the recorder in a failed state that
     /// nothing read.
     func startRecording() async {
         notice = nil
+        toldAlarms = [:]
+        // Before the conversation and not in the middle of it: this is how somebody
+        // looking at something else is told that a recording is in trouble.
+        askToNotify()
         await recorder.start(language: language)
         if case .failed(let message) = recorder.state { notice = message }
     }
@@ -320,15 +508,23 @@ final class AppModel: ObservableObject {
     /// in the room, or to record the next one straight away; a run that began on
     /// its own would hold the machine for as long as the conversation lasted.
     @discardableResult
-    func stopRecording() async -> URL? {
+    func stopRecording() async -> URL? { closeRecording() }
+
+    /// The same, for a caller that cannot wait: the quit. When this returns the
+    /// file is closed and its row is in the saved queue.
+    @discardableResult
+    func closeRecording() -> URL? {
         let wasRecording = recorder.isRecording
-        guard let url = await recorder.stop() else {
+        guard let url = recorder.finishRecording() else {
             // Nothing was kept, and the recorder's reason was drawn only in the
             // recording pane, which is gone by now.
-            if wasRecording { notice = recorder.warning }
+            if wasRecording {
+                notice = recorder.warning
+                recordingEnded.send(nil)
+            }
             return nil
         }
-        keep(url)
+        recordingEnded.send(keep(url))
         return url
     }
 
@@ -336,15 +532,14 @@ final class AppModel: ObservableObject {
     @discardableResult
     private func keep(_ url: URL) -> UUID? {
         // The language chosen for the microphone is the language of what was just
-        // recorded.
-        enqueue([(url: url, collection: "")], language: language)
+        // recorded. `recordingEnded` tells the window which row it became; the first
+        // row of the queue, which `selectFirst` means, is another recording.
+        enqueue([(url: url, collection: "")], language: language, select: false)
         // A silent recording is kept, and the warning goes with its row: that is
         // where the person lands, and it stays true after the next recording.
         guard let i = queue.items.firstIndex(where: { $0.path == canonicalPath(url.path) })
         else { return nil }
-        if let warning = recorder.warning {
-            queue.items[i].note = QueueItem.Note(text: warning, isWarning: true)
-        }
+        if let warning = recorder.warning { queue.items[i].say(warning, isWarning: true) }
         return queue.items[i].id
     }
 
@@ -358,6 +553,69 @@ final class AppModel: ObservableObject {
         // recording that ended on its own is something they have to be told.
         notice = recorder.warning
         recordingEnded.send(id)
+        tellAboutTheMicrophone("The recording has stopped. Open Scriba to see why.")
+    }
+
+    /// A part of a recording that goes on in another folder. It is queued now, not
+    /// at the end: it is finished, and whatever happens to the rest it is safe.
+    private func keepPart(_ url: URL) {
+        enqueue([(url: url, collection: "")], language: language, select: false)
+        guard let i = queue.items.firstIndex(where: { $0.path == canonicalPath(url.path) })
+        else { return }
+        queue.items[i].say("A part of a recording: the disk stopped taking it, and what follows "
+                           + "is in a file of its own.", isWarning: true)
+    }
+
+    /// Seconds before the same alarm is told a second time. A loose cable goes in and
+    /// out for minutes, and each time would be a banner and a sound. Not a setting.
+    var tellAgainAfter: Double = 60
+    /// When each alarm of this recording was last told, by its words.
+    private var toldAlarms: [String: TimeInterval] = [:]
+    private var tellingLater: Task<Void, Never>?
+
+    /// One notification when an alarm goes up. One that went away and is back too soon
+    /// waits, and is told then if it is still up.
+    private func tellAlarm(_ text: String?) {
+        tellingLater?.cancel()
+        tellingLater = nil
+        guard let text else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let last = toldAlarms[text] ?? -Double.infinity
+        let wait = last + tellAgainAfter - now
+        guard wait > 0 else {
+            toldAlarms[text] = now
+            tellAboutTheMicrophone(text)
+            return
+        }
+        tellingLater = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.tellAlarm(text)
+        }
+    }
+
+    /// For what is news once and written in the pane every time. Not told later: by then
+    /// the first microphone may be back.
+    private func tellUnlessJustTold(_ text: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = toldAlarms[text], now - last < tellAgainAfter { return }
+        toldAlarms[text] = now
+        tellAboutTheMicrophone(text)
+    }
+
+    /// Say it outside the window too, whichever application is in front. It used to be
+    /// left out when that was Scriba, which it still is with its window closed: the
+    /// recording ended and nothing on the Mac said so.
+    private func tellAboutTheMicrophone(_ text: String) {
+        notifier.post(BatchNotice.Text(title: "Scriba", body: text, aboutTheMicrophone: true))
+    }
+
+    /// Once for each launch while the question is open. The system remembers the
+    /// answer, so the person is asked once ever.
+    private func askToNotify() {
+        guard !asked else { return }
+        asked = true
+        notifier.askIfUndecided()
     }
 
     // MARK: - running
@@ -445,12 +703,7 @@ final class AppModel: ObservableObject {
         outcomes = []
         wasBatch = runningAll
         // Not at launch: somebody who only looks at transcripts is never asked.
-        // The system remembers the answer, so this asks once ever, and the flag
-        // keeps it to once for each launch while the question is still open.
-        if !asked {
-            asked = true
-            notifier.askIfUndecided()
-        }
+        askToNotify()
     }
 
     /// A run ended and nothing followed it: the series is over. Say how it went,
@@ -489,6 +742,8 @@ final class AppModel: ObservableObject {
             return
         }
         batchFailures = []
+        // Nothing waits: the press is for the ones that failed (`Queue.startTitle`).
+        if queue.waiting.isEmpty { queue.retryFailed() }
         runningAll = queue.waiting.count > 1
         next()
     }
@@ -547,6 +802,9 @@ final class AppModel: ObservableObject {
     /// Everything still waiting goes back to waiting rather than being thrown
     /// away: the files are still listed and one more press starts them again.
     func stopEverything() {
+        // Nothing is being transcribed while names are saved, and a save is never
+        // stopped halfway.
+        guard !engine.isNaming else { return }
         runningAll = false
         upNext = []
         chaining = false
@@ -559,15 +817,15 @@ final class AppModel: ObservableObject {
 
     /// The last resort for a failed row: the reason the engine wrote into the
     /// job's state.json (`failed`), read through the list, which is how the app
-    /// reads every job. The list hides a job whose recording is queued, but not
-    /// from the model. A read that was already running may predate the failure,
+    /// reads every job. The window hides a job whose recording is queued; the model
+    /// still has it. A read that was already running may predate the failure,
     /// so a second one is made before giving up.
     private func readReasonFromJob(_ item: QueueItem, replacing old: String) {
         Task {
             var written = ""
             for _ in 0..<2 where written.isEmpty {
                 await store.reloadAndWait()
-                written = store.jobs.first { canonicalPath($0.sourcePath) == item.path }?.failed ?? ""
+                written = store.jobs.first { $0.path == item.path }?.failed ?? ""
             }
             guard !written.isEmpty else { return }
             let better = Engine.summarise(Engine.oneLine(written))
@@ -596,7 +854,7 @@ final class AppModel: ObservableObject {
             // The row leaves whether or not the job is found: a finished
             // recording has nothing left to wait for. Matching by the engine's
             // spelling of the path, not the Finder's, is what finds it.
-            let job = store.jobs.first { canonicalPath($0.sourcePath) == path }
+            let job = store.jobs.first { $0.path == path }
             queue.remove(item.id)
             followed.send(Followed(itemID: item.id, jobDir: job?.jobDir))
         }

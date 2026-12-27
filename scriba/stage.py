@@ -1,9 +1,9 @@
 """Run one stage of a job in a process of its own, so that what it took goes back.
 
-Transcription and alignment put gigabytes on the GPU: CTranslate2's Metal backend
-for whisper, and MPSGraph programs that torch keeps for the life of the process,
-one per input shape, for the aligner (whisperX feeds it a differently sized
-segment every time, hundreds of shapes on a long file). None of that comes back
+Transcription puts gigabytes on the GPU through CTranslate2's Metal backend. The
+aligner did too until December 2026, when it moved to the CPU: MPSGraph programs
+that torch keeps for the life of the process, one per input shape (whisperX feeds it
+a differently sized segment every time, hundreds on a long file). None of that comes back
 while the process lives. `del`, `gc.collect()` and `torch.mps.empty_cache()` do not
 reach it. On a 16 GB Mac an 86 minute recording went through transcription and
 failed at diarization, the next stage, with "MPS backend out of memory (MPS
@@ -234,6 +234,26 @@ def child_main() -> None:
     # exit has crashed before, after the work was done and written, and a crash on
     # the way out turns a finished stage into an exit code nobody asked for.
     os._exit(code)
+
+
+def stop_when_closed(fd: int) -> None:
+    """Stop this process, as the app's Stop would, when the other end of `fd` closes.
+
+    For the engine the app starts. An app that crashes or is force quit sends nothing,
+    and the engine went on with no window: to its next line of output in a
+    transcription, to the end of the stage in a diarization, holding the GPU and the
+    recording, which the app opened again then found "already being transcribed". The
+    app holds the write end for as long as it lives, and no way of dying keeps it open.
+    """
+    def watch() -> None:
+        try:
+            while os.read(fd, 1):
+                pass
+        except OSError:
+            return      # nothing to watch, which says nothing about the app
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=watch, name="app", daemon=True).start()
 
 
 def _exit_with_parent(fd: int) -> None:

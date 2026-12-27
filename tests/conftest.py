@@ -54,6 +54,24 @@ def mac_left_alone(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_helper_is_built(isolated_home, monkeypatch):
+    """No test compiles a Swift helper, least of all into the real ~/.scriba/bin.
+
+    apple.py and spatial.py fix where theirs goes when they are imported, before the home
+    is redirected. A test that reached the Audio Mix built one there, and the check below
+    could only say so afterwards.
+    """
+    from scriba import apple, spatial
+
+    def forbidden(source, binary, what):
+        raise AssertionError(f"a test tried to build {what}")
+
+    for module in (apple, spatial):
+        monkeypatch.setattr(module, "BINARY", isolated_home / "bin" / module.BINARY.name)
+        monkeypatch.setattr(module, "compile_helper", forbidden)
+
+
+@pytest.fixture(autouse=True)
 def real_home_untouched():
     """Fail a test that modified the real ~/.scriba, rather than let it pass."""
     def snapshot() -> set[tuple[str, int]]:
@@ -70,6 +88,18 @@ def real_home_untouched():
         f"this test wrote into the real {REAL_HOME}: "
         f"{sorted(name for name, _ in changed)[:5]}"
     )
+
+
+@pytest.fixture
+def a_model_behind_a_token(monkeypatch):
+    """Separate the voices with a model that Hugging Face gives only for a token.
+
+    The one scriba comes with asks for none, so what happens without a token is reached
+    only like this, as somebody who sets SCRIBA_DIARIZATION_MODEL reaches it.
+    """
+    from scriba import diarize
+    monkeypatch.setattr(diarize, "DIARIZATION_MODEL", "pyannote/another-model")
+    assert diarize.needs_token()
 
 
 @pytest.fixture

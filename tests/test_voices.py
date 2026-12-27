@@ -577,6 +577,178 @@ def _snapshot(directory: Path):
                   for p in directory.rglob("*") if p.is_file())
 
 
+# --------------------------------------------------------------------------- #
+# taking back a print
+# --------------------------------------------------------------------------- #
+
+def came_from(job="colloquio-1a2b3c", voice="SPEAKER_00", separation="aaa",
+              source="colloquio.m4a"):
+    return V.print_origin(job, voice, separation, source)
+
+
+def test_a_print_says_which_recording_and_which_voice_it_came_from(reg):
+    reg.enroll("Alba Verzieri", vec(0.9), source="colloquio.m4a", origin=came_from())
+    reg.save()
+    assert V.VoiceRegistry().origins == {0: came_from()}
+    # Beside the people: a scriba from before this builds a Person from all that it finds.
+    raw = json.loads(V.REGISTRY_PATH.read_text())
+    assert set(raw["people"][0]) == {"id", "name", "aliases", "note", "rows", "sources",
+                                     "created", "updated"}
+
+
+def test_withdraw_takes_the_print_of_that_voice_and_leaves_the_good_ones(reg):
+    """One good print of Alba, then a stranger named Alba by mistake."""
+    stranger = vec(0.2, axis=2)
+    alba = reg.enroll("Alba Verzieri", vec(0.95, axis=1), source="lunedi.m4a",
+                      origin=came_from("lunedi-1", source="lunedi.m4a"))
+    reg.enroll("Alba Verzieri", stranger, source="colloquio.m4a", origin=came_from())
+    assert reg.match(stranger).accepted is True
+
+    assert reg.withdraw(came_from(), stranger) == ["Alba Verzieri"]
+
+    assert reg.match(stranger).accepted is False
+    assert reg.match(PROBE).person is alba
+    assert alba.rows == [0] and alba.sources == ["lunedi.m4a"]
+
+
+def test_withdraw_never_takes_another_voice_of_the_same_recording(reg):
+    """Two voices of one recording can sound the same to the model."""
+    reg.enroll("Alba Verzieri", vec(1.0), origin=came_from(voice="SPEAKER_00"))
+    reg.enroll("Bruno Meltrame", vec(1.0), origin=came_from(voice="SPEAKER_01"))
+
+    assert reg.withdraw(came_from(voice="SPEAKER_01"), vec(1.0)) == ["Bruno Meltrame"]
+
+    assert reg.by_name("Alba Verzieri").rows == [0]
+
+
+def test_withdraw_finds_the_print_of_an_old_registry_by_the_print_itself(reg):
+    reg.enroll("Alba Verzieri", vec(0.95, axis=1), source="lunedi.m4a")
+    reg.enroll("Alba Verzieri", vec(0.2, axis=2), source="colloquio.m4a")
+    reg.save()
+    raw = json.loads(V.REGISTRY_PATH.read_text())
+    del raw["prints"]
+    V.REGISTRY_PATH.write_text(json.dumps(raw))
+
+    old = V.VoiceRegistry()
+    assert old.withdraw(came_from(), vec(0.2, axis=2), source="colloquio.m4a") \
+        == ["Alba Verzieri"]
+
+    alba = old.by_name("Alba Verzieri")
+    assert alba.rows == [0] and alba.sources == ["lunedi.m4a"]
+
+
+def test_withdraw_keeps_the_name_that_is_right(reg):
+    """Two names swapped, then corrected: both people held both prints, and neither
+    was recognised again."""
+    ada, bruno = vec(0.3, axis=1), vec(0.3, axis=2)
+    a, b = came_from(voice="SPEAKER_00"), came_from(voice="SPEAKER_01")
+    reg.enroll("Alba Verzieri", bruno, origin=b)
+    reg.enroll("Bruno Meltrame", ada, origin=a)
+    for name, print_, origin in (("Alba Verzieri", ada, a), ("Bruno Meltrame", bruno, b)):
+        reg.withdraw(origin, print_, keep=name)
+        reg.enroll(name, print_, origin=origin)
+
+    assert reg.match(ada).person.name == "Alba Verzieri"
+    assert reg.match(bruno).person.name == "Bruno Meltrame"
+    assert sorted(len(p.rows) for p in reg.people.values()) == [1, 1]
+
+
+def test_a_misspelling_with_no_print_left_is_nobody(reg):
+    reg.enroll("Alva Verzieri", vec(0.9), origin=came_from())
+    reg.withdraw(came_from(), vec(0.9), keep="Alba Verzieri")
+    assert reg.people == {}
+
+
+def test_one_voice_of_one_recording_files_one_print(reg):
+    p = reg.enroll("Alba Verzieri", vec(0.9, axis=1), origin=came_from())
+    reg.enroll("Alba Verzieri", vec(0.8, axis=2), origin=came_from())
+    assert p.rows == [1], "the print from the newer separation replaces the older one"
+
+
+def test_a_print_follows_its_voice_to_its_new_label(reg):
+    reg.enroll("Alba Verzieri", vec(0.9, axis=1), origin=came_from(voice="SPEAKER_00"))
+    reg.enroll("Bruno Meltrame", vec(0.9, axis=2), origin=came_from(voice="SPEAKER_01"))
+    reg.enroll("Cora Ripaldi", vec(0.9, axis=3), origin=came_from("altro-9", "SPEAKER_00"))
+
+    assert reg.follow("colloquio-1a2b3c", "aaa",
+                      {"SPEAKER_00": "SPEAKER_01", "SPEAKER_01": "SPEAKER_00"}, "bbb")
+
+    assert [(o["job"], o["voice"], o["separation"]) for o in reg.origins.values()] == [
+        ("colloquio-1a2b3c", "SPEAKER_01", "bbb"), ("colloquio-1a2b3c", "SPEAKER_00", "bbb"),
+        ("altro-9", "SPEAKER_00", "aaa")]
+
+
+def test_a_refused_name_is_not_proposed_again(reg):
+    reg.enroll("Alba Verzieri", vec(0.95, axis=1))
+    m = reg.match(PROBE, refused=["alba verzieri"])
+    assert m.person is None and m.candidate is None
+
+
+def test_with_one_name_refused_a_closer_person_is_recognised(reg):
+    reg.enroll("Alba Verzieri", vec(0.90, axis=1))
+    bruno = reg.enroll("Bruno Meltrame", vec(0.93, axis=2))
+    assert reg.match(PROBE).accepted is False, "too close to call"
+    assert reg.match(PROBE, refused=["Alba Verzieri"]).person is bruno
+
+
+def test_whoever_comes_after_a_refused_name_is_only_a_suggestion(reg):
+    reg.enroll("Alba Verzieri", vec(0.95, axis=1))
+    bruno = reg.enroll("Bruno Meltrame", vec(0.80, axis=2))
+    m = reg.match(PROBE, refused=["Alba Verzieri"])
+    assert m.person is None and m.candidate is bruno
+
+
+# --------------------------------------------------------------------------- #
+# one person, whichever way the name is spelled
+# --------------------------------------------------------------------------- #
+
+COMPOSED, DECOMPOSED = "Jos\u00e9 Verdal", "Jose\u0301 Verdal"
+
+
+@pytest.mark.parametrize("other", [DECOMPOSED, "Jose Verdal", "JOS\u00c9  VERDAL"])
+def test_accents_and_unicode_spellings_are_one_person(reg, other):
+    """The Mac hands over both spellings of the accent, and people leave it out."""
+    p = reg.enroll(COMPOSED, vec(0.9, axis=1), source="lunedi.m4a")
+    assert reg.by_name(other) is p
+    assert reg.enroll(other, vec(0.5, axis=2), source="martedi.m4a") is p
+    assert len(reg.people) == 1 and p.rows == [0, 1]
+    assert p.name == COMPOSED, "the spelling on file is the one that stays"
+
+
+def test_the_exact_spelling_wins_when_both_are_already_on_file(reg):
+    """An older registry can hold the two spellings as two people."""
+    plain = reg.enroll("Jose Verdal", vec(0.9, axis=1))
+    accented = V.Person(id="x", name=COMPOSED)
+    reg.people["x"] = accented
+    assert reg.by_name(DECOMPOSED) is accented
+    assert reg.by_name("jose verdal") is plain
+
+
+def test_two_spellings_on_file_are_not_ambiguous_with_each_other(reg):
+    reg.enroll("Jose Verdal", vec(0.95, axis=1))
+    reg.enroll("Bruno Meltrame", vec(0.94, axis=2))
+    twin = reg.by_name("Bruno Meltrame")
+    twin.name = COMPOSED
+
+    m = reg.match(PROBE)
+
+    assert m.accepted is True
+    assert m.person.name == "Jose Verdal"
+    assert m.runner_up is None
+
+
+def test_marks_that_are_letters_in_their_own_script_are_kept():
+    """Only the accents of Latin, Greek and Cyrillic go. In Japanese the same marks
+    make another letter, and two people's names would fall together."""
+    assert V.name_key("\u30ac\u30af") != V.name_key("\u30ab\u30af")
+
+
+def test_a_person_can_be_renamed_to_the_accented_spelling(reg):
+    p = reg.enroll("Jose Verdal", vec(0.9))
+    assert reg.rename("Jose Verdal", COMPOSED) is p
+    assert p.name == COMPOSED
+
+
 def test_the_registry_writes_only_under_the_isolated_home(reg, tmp_path):
     real = Path.home() / ".scriba" / "voices"
     before = _snapshot(real)

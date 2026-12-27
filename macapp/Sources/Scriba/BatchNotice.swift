@@ -13,6 +13,10 @@ enum BatchNotice {
     struct Text: Equatable {
         let title: String
         let body: String
+        /// About the recording that is going on now, not about a run. The two stand
+        /// side by side: the end of a batch must not take down "the recording
+        /// stopped".
+        var aboutTheMicrophone = false
     }
 
     /// What to say about the recordings of one run, or nil when there is
@@ -47,7 +51,11 @@ protocol BatchNotifying: AnyObject {
 final class SystemNotifier: BatchNotifying {
     /// The same identifier every time, so a notification still on the screen from
     /// the last run is replaced by this one instead of piling up.
-    private static let identifier = "dev.nerelli.scriba.batch-end"
+    nonisolated static let identifier = "dev.nerelli.scriba.batch-end"
+    nonisolated static let microphoneIdentifier = "dev.nerelli.scriba.recording"
+
+    /// The centre holds its delegate weakly, so it is kept here.
+    private let presenter = NotificationPresenter()
 
     /// Nil for anything that is not an application bundle. Asking
     /// `UNUserNotificationCenter` for its current centre from a bare executable
@@ -55,7 +63,16 @@ final class SystemNotifier: BatchNotifying {
     /// the process.
     private var center: UNUserNotificationCenter? {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return nil }
-        return UNUserNotificationCenter.current()
+        let center = UNUserNotificationCenter.current()
+        center.delegate = presenter
+        return center
+    }
+
+    /// How a notification is shown while Scriba is the active application. The system
+    /// shows none unless it is told to, and with the window closed Scriba is still the
+    /// active one. The end of a run stays hidden: whoever uses the app sees it there.
+    nonisolated static func whileActive(_ identifier: String) -> UNNotificationPresentationOptions {
+        identifier == microphoneIdentifier ? [.banner, .list, .sound] : []
     }
 
     func askIfUndecided() {
@@ -77,9 +94,21 @@ final class SystemNotifier: BatchNotifying {
             content.body = text.body
             content.sound = .default
             // No category and so no buttons: pressing it only brings the app forward.
-            let request = UNNotificationRequest(identifier: Self.identifier,
-                                                content: content, trigger: nil)
+            let request = UNNotificationRequest(
+                identifier: text.aboutTheMicrophone ? Self.microphoneIdentifier : Self.identifier,
+                content: content, trigger: nil)
             try? await center.add(request)
         }
+    }
+}
+
+/// Asked by the system, on a thread of its own, before it shows something from an
+/// application that is active.
+private final class NotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler(SystemNotifier.whileActive(notification.request.identifier))
     }
 }

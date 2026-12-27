@@ -11,8 +11,8 @@ The threshold carries all the weight. Counting every gap, a real 405 s
 conversation came out at 81.8 s missing, which read as a quarter of the meeting
 lost. It was not: the median gap was 0.14 s, because pyannote's turns include the
 pauses inside them and no transcript writes down breathing. The tests below pin
-the behaviour that keeps that number honest, in particular that a gap under the
-threshold is not reported at all.
+the behaviour that keeps that number honest: a gap under the threshold is not
+reported at all, time is counted once, and only text covers speech.
 """
 
 from __future__ import annotations
@@ -88,3 +88,46 @@ def test_a_transcript_running_past_the_diarized_speech_reports_nothing():
 def test_speech_total_is_the_diarized_time_not_the_file_length():
     _, speech = dia((0, 10), (20, 30)).untranscribed(segs((0, 10), (20, 30)))
     assert speech == 20.0
+
+
+# --------------------------------------------------------------------------- #
+# time is counted once
+# --------------------------------------------------------------------------- #
+
+def test_two_voices_over_the_same_gap_are_one_gap():
+    """Regression. The walk went turn by turn, so a stretch two people talked over
+    and nobody transcribed was listed twice and its seconds were added twice."""
+    both = dia((0, 30), (18, 30))
+    assert both.gaps(segs((0, 20))) == [(20.0, 30.0)]
+    assert both.untranscribed(segs((0, 20))) == (10.0, 30.0)
+
+
+def test_the_total_of_speech_counts_an_overlap_once():
+    _, speech = dia((0, 10), (5, 15), (20, 25)).untranscribed(segs((0, 25)))
+    assert speech == 20.0
+    assert dia((0, 10), (5, 15), (20, 25)).speech_spans() == [(0, 15), (20, 25)]
+
+
+def test_a_gap_that_passes_from_one_voice_to_the_next_is_whole():
+    # A second and a half each, one after the other: under the floor on their own,
+    # and three seconds of talk nobody wrote down together.
+    assert dia((0, 11.5), (11.5, 13)).gaps(segs((0, 10))) == [(10.0, 13.0)]
+
+
+def test_the_time_of_each_voice_still_counts_its_own_overlap():
+    """Who spoke for how long is another question: two people talking at once both spoke."""
+    d = dia((0, 10), (5, 15))
+    assert d.speech_time() == {"SPEAKER_00": 10.0, "SPEAKER_01": 10.0}
+
+
+# --------------------------------------------------------------------------- #
+# a segment with nothing in it
+# --------------------------------------------------------------------------- #
+
+def test_an_empty_segment_does_not_cover_the_window_it_spans():
+    """Regression. A window left empty comes back from the aligner as a segment with no
+    text and its whole thirty seconds, which passed for thirty seconds of transcript."""
+    empty = [{"start": 0, "end": 30, "text": "..."}, {"start": 30, "end": 60, "text": ""},
+             {"start": 60, "end": 70, "text": "  "}, {"start": 70, "end": 80, "text": None}]
+    assert dia((0, 80)).gaps(empty) == [(30, 80)]
+    assert dia((0, 80)).untranscribed(empty) == (50, 80)

@@ -950,7 +950,8 @@ def test_no_english_words_are_left_in_a_translated_document(code):
                 "unattributed"):
         assert english[key] not in doc, (code, key)
     for sentence in ("Do not guess", "are marked", "never spoken", "automatic speech",
-                     "of speech", "going back to the audio", "The longest of these"):
+                     "of speech", "going back to the audio", "Listen to it",
+                     "somebody speaks"):
         assert sentence not in doc, (code, sentence)
 
 
@@ -1018,13 +1019,13 @@ def test_the_unidentified_line_agrees_with_the_count(conversation, code, one, ma
 
 
 @pytest.mark.parametrize("code,total,where", [
-    ("en", "00:42 of the 05:00 of speech", "The longest of these start at 00:10, 01:40."),
-    ("it", "00:42 dei 05:00 di parlato", "I più lunghi iniziano a 00:10, 01:40."),
-    ("es", "00:42 de los 05:00 de habla", "Los más largos empiezan en 00:10, 01:40."),
+    ("en", "00:42 of the 05:00 of speech", "Listen to it at 00:10 (12 s), 01:40 (30 s)."),
+    ("it", "00:42 dei 05:00 di parlato", "Da riascoltare a 00:10 (12 s), 01:40 (30 s)."),
+    ("es", "00:42 de los 05:00 de habla", "Conviene escuchar en 00:10 (12 s), 01:40 (30 s)."),
 ])
 def test_the_not_transcribed_line_says_how_much_and_where(code, total, where):
     label = export.words(code)["not_transcribed"]
-    gaps = [[10.0, 25.0], [100.0, 112.0]]
+    gaps = [[100.0, 130.0], [10.0, 22.0]]
     with_gaps = source_doc([turn("SPEAKER_00", 0, "Ciao.")], title="T", language=code,
                            untranscribed_seconds=42.0, speech_seconds=300.0,
                            untranscribed_gaps=gaps)
@@ -1034,7 +1035,7 @@ def test_the_not_transcribed_line_says_how_much_and_where(code, total, where):
     no_gaps = source_doc([turn("SPEAKER_00", 0, "Ciao.")], title="T", language=code,
                          untranscribed_seconds=42.0, speech_seconds=300.0)
     assert total in line_starting(no_gaps, f"- **{label}**")
-    assert where.split(" at ")[0].split(" a ")[0] not in line_starting(no_gaps, f"- **{label}**")
+    assert where.split(" 00:")[0] not in line_starting(no_gaps, f"- **{label}**")
 
     short = source_doc([turn("SPEAKER_00", 0, "Ciao.")], title="T", language=code,
                        untranscribed_seconds=4.9, speech_seconds=300.0)
@@ -1077,6 +1078,14 @@ DATE_LINES = [
                            "time, which may not be when the conversation happened)"),
     ("en", "file modified", "- **Date**: 2026-03-04 09:30 (from the file's modification "
                             "time, which may not be when the conversation happened)"),
+    ("en", "file converted", "- **Date**: 2026-03-04 09:30 (from the file's conversion "
+                             "time, which may not be when the conversation happened)"),
+    ("it", "file converted", "- **Data**: 2026-03-04 09:30 (dall'ora di conversione del "
+                             "file, che può non coincidere con il momento della "
+                             "conversazione)"),
+    ("es", "file converted", "- **Fecha**: 2026-03-04 09:30 (de la hora de conversión del "
+                             "archivo, que puede no coincidir con el momento de la "
+                             "conversación)"),
     ("en", "the scanner", "- **Date**: 2026-03-04 09:30 (date taken from: the scanner; "
                           "it may not be when the conversation happened)"),
     ("it", "file created", "- **Data**: 2026-03-04 09:30 (dall'ora di creazione del "
@@ -1109,17 +1118,17 @@ def test_the_date_line_reads_whole_for_every_source_in_every_language(
     assert line == expected
     # The value the state keeps never reaches the page, and "file" is not said twice:
     # the old sentence read "from the file's file created time".
-    if source in export._FILE_TIME_KINDS:
+    if source in export.FILE_TIME_KINDS:
         assert source not in line
     assert "file's file" not in line
 
 
 @pytest.mark.parametrize("code", ["en", "it", "es", "de"])
 def test_every_source_the_engine_can_store_has_its_own_words(code):
-    """Tied to audio.recorded_at itself, so a third source added there fails here.
+    """Tied to audio.recorded_at itself, so another source added there fails here.
 
-    Both filesystem branches are run for real, and what each returns goes into the
-    document. A source nobody wrote a word for would come out in the sentence meant
+    Every branch that is not the recorder is run for real, and what each returns goes
+    into the document. A source nobody wrote a word for would come out in the sentence meant
     for the unknown, which names it as it came: a state value such as "file
     created" on the page is exactly that.
     """
@@ -1127,17 +1136,18 @@ def test_every_source_the_engine_can_store_has_its_own_words(code):
     born = SimpleNamespace(st_birthtime=when.timestamp(), st_mtime=when.timestamp())
     only_modified = SimpleNamespace(st_mtime=when.timestamp())
     seen = set()
-    for stat in (born, only_modified):
-        info = SimpleNamespace(created="", path=SimpleNamespace(stat=lambda s=stat: s))
+    for stat, created in ((born, ""), (only_modified, ""), (born, "2026-03-04T09:30:00")):
+        info = SimpleNamespace(created=created, device="", memo_uuid="", duration=600.0,
+                               path=SimpleNamespace(stat=lambda s=stat: s))
         recorded, source = audio.recorded_at(info)
         seen.add(source)
         doc = source_doc([turn("SPEAKER_00", 0, "Ciao.")], title="T", language=code,
                          recorded=recorded, recorded_source=source)
         line = line_starting(doc, "- **" + export.words(code)["date"])
-        assert source in export._FILE_TIME_KINDS
+        assert source in export.FILE_TIME_KINDS
         assert source not in line
         assert export.words(code)["date_from_other"].split("{")[0] not in line
-    assert seen == {"file created", "file modified"}
+    assert seen == {"file created", "file modified", "file converted"}
 
 
 def test_a_translated_document_with_nothing_to_flag_is_still_whole():
@@ -1228,3 +1238,377 @@ def test_write_all_without_a_language_keeps_assuming_italian(tmp_path, job):
     job["meta"].pop("language")
     text = write_all(tmp_path, STEM, ["source"], **job)[0].read_text()
     assert "## Panoramica" in text and "- **Lingua**: it" in text
+
+
+# --------------------------------------------------------------------------- #
+# what the page says about itself
+# --------------------------------------------------------------------------- #
+#
+# Nine people read 23 finished documents against their audio. What misled them was
+# never a wrong heading: it was the page knowing something and not saying it, or saying
+# it a hundred lines from where it mattered. Everything here is invented text.
+
+NAMED = {"SPEAKER_00": "Ada Verdolini", "SPEAKER_01": "Bruno Cassaro"}
+
+
+def body_of(doc: str, language: str = "en") -> list[str]:
+    """Every line of the transcript section that is not empty, notes included."""
+    w = export.words(language)
+    body = doc.split(f"## {w['transcript']}", 1)[1].split(f"## {w['to_check']}", 1)[0]
+    return [ln for ln in body.splitlines() if ln]
+
+
+def bullet(doc: str, key: str, language: str = "en") -> str | None:
+    label = f"- **{export.words(language)[key]}**"
+    return next((ln for ln in doc.splitlines() if ln.startswith(label)), None)
+
+
+def quiet_talk():
+    return [turn("SPEAKER_00", 0.0, "Partiamo dal bilancio.", 0.99, end=20.0),
+            turn("SPEAKER_01", 45.0, "Manca la voce dei trasporti.", 0.99, end=60.0),
+            turn("SPEAKER_00", 63.0, "La aggiungo stasera.", 0.99, end=70.0)]
+
+
+# ---- missing speech, where it is missing
+
+@pytest.mark.parametrize("code,line", [
+    ("en", "*[00:21, 18 s: somebody speaks, nothing was transcribed]*"),
+    ("it", "*[00:21, 18 s: qualcuno parla, non è stato trascritto nulla]*"),
+    ("es", "*[00:21, 18 s: alguien habla, no se transcribió nada]*"),
+    ("de", "*[00:21, 18 s: somebody speaks, nothing was transcribed]*"),
+])
+def test_missing_speech_has_a_line_where_it_is_missing(code, line):
+    doc = source_doc(quiet_talk(), title="T", names=NAMED, language=code,
+                     untranscribed_seconds=20.5, speech_seconds=80.0,
+                     untranscribed_gaps=[[21.0, 39.0], [60.4, 62.9]])
+    assert body_of(doc, code) == [
+        "**Ada Verdolini** [00:00]: Partiamo dal bilancio.",
+        line,
+        "**Bruno Cassaro** [00:45]: Manca la voce dei trasporti.",
+        # Two seconds and a half before the last turn: counted in the header, and no
+        # line of its own. A line per breath would bury the ones worth opening.
+        "**Ada Verdolini** [01:03]: La aggiungo stasera.",
+    ]
+    assert "00:21 (18 s), 01:00 (2 s)" in bullet(doc, "not_transcribed", code)
+
+
+def test_missing_speech_after_the_last_turn_is_not_lost():
+    doc = source_doc(quiet_talk(), title="T", names=NAMED, untranscribed_seconds=95.0,
+                     speech_seconds=180.0, untranscribed_gaps=[[70.0, 165.0]])
+    assert body_of(doc)[-1] == "*[01:10, 1 min 35 s: somebody speaks, nothing was transcribed]*"
+
+
+def test_gaps_with_only_a_breath_between_them_are_one_place():
+    """The diarizer cuts at every pause. Somebody who spoke for half a minute into
+    nothing is one place to listen to, not five."""
+    gaps = [[21.0, 25.0], [26.0, 30.0], [33.0, 36.0], [47.0, 51.0]]
+    turns = [turn("SPEAKER_00", 0.0, "Uno.", end=20.0),
+             turn("SPEAKER_01", 40.0, "Due.", end=46.0),
+             turn("SPEAKER_00", 60.0, "Tre.", end=70.0)]
+    assert export.missing_places(gaps, turns) == [(21.0, 11.0), (47.0, 4.0)]
+    # Half a minute of nobody speaking is a pause in the conversation, not in a sentence.
+    assert export.missing_places([[21.0, 25.0], [55.0, 59.0]], turns[:1]) == [
+        (21.0, 4.0), (55.0, 4.0)]
+
+
+def test_words_between_two_gaps_keep_them_apart():
+    turns = [turn("SPEAKER_00", 0.0, "Uno.", end=10.0),
+             turn("SPEAKER_01", 16.04, "Due.", end=17.0),
+             turn("SPEAKER_00", 25.0, "Tre.", end=30.0)]
+    assert export.missing_places([[10.0, 16.0], [17.0, 25.0]], turns) == [(10.0, 6.0), (17.0, 8.0)]
+
+
+def test_the_header_picks_the_longest_and_keeps_them_in_the_order_they_were_said():
+    gaps = [[100.0 * i, 100.0 * i + 5 + i] for i in range(1, 13)]        # 6 s to 17 s
+    doc = source_doc([turn("SPEAKER_00", 0.0, "Uno.", end=50.0)], title="T", names=NAMED,
+                     untranscribed_seconds=138.0, speech_seconds=900.0, untranscribed_gaps=gaps)
+    line = bullet(doc, "not_transcribed")
+    assert "The longest, in time order: 05:00 (8 s), 06:40 (9 s)" in line
+    assert "20:00 (17 s). The transcript marks every one of 5 s or more." in line
+    assert "01:40 (6 s)" not in line and line.count(" s)") == export.SHOWN
+    # All twelve are in the transcript all the same.
+    assert sum("nothing was transcribed" in ln for ln in body_of(doc)) == 12
+
+
+def test_what_the_header_calls_five_seconds_has_its_line():
+    """4.6 s is written "5 s" in the header, beside "marks every one of 5 s or more"."""
+    doc = source_doc(quiet_talk(), title="T", names=NAMED, untranscribed_seconds=6.8,
+                     speech_seconds=80.0, untranscribed_gaps=[[25.0, 29.6], [60.4, 62.6]])
+    assert "00:25 (5 s), 01:00 (2 s)" in bullet(doc, "not_transcribed")
+    assert [ln for ln in body_of(doc) if ln.startswith("*[")] == [
+        "*[00:25, 5 s: somebody speaks, nothing was transcribed]*"]
+
+
+def test_a_page_with_next_to_nothing_missing_says_nothing():
+    doc = source_doc(quiet_talk(), title="T", names=NAMED, untranscribed_seconds=2.5,
+                     speech_seconds=80.0, untranscribed_gaps=[[60.4, 62.9]])
+    assert bullet(doc, "not_transcribed") is None
+    assert not [ln for ln in body_of(doc) if ln.startswith("*[")]
+
+
+@pytest.mark.parametrize("seconds,said", [
+    (2.4, "2 s"), (59.4, "59 s"), (59.6, "1 min"), (125.0, "2 min 5 s"), (3600, "60 min")])
+def test_length_reads_as_it_is_said(seconds, said):
+    assert export.length(seconds) == said
+
+
+# ---- the participants
+
+def test_one_person_under_two_labels_is_listed_once_with_all_their_time():
+    turns = [turn("SPEAKER_00", 0, "Uno."), turn("SPEAKER_01", 5, "Due."),
+             turn("SPEAKER_02", 9, "Tre."), turn("SPEAKER_03", 12, "Quattro.")]
+    names = {"SPEAKER_00": "Ada Verdolini", "SPEAKER_02": "Ada Verdolini",
+             "SPEAKER_01": "Bruno Cassaro"}
+    doc = source_doc(turns, title="T", names=names, speaker_stats={
+        "SPEAKER_00": 600.0, "SPEAKER_01": 95.0, "SPEAKER_02": 47.0})
+    assert bullet(doc, "participants") == (
+        "- **Participants**: Ada Verdolini (10:47 of speech), Bruno Cassaro (01:35 of "
+        "speech), Voice 4")
+
+
+# ---- who said it
+
+def many_turns(shaky: int, total: int):
+    """`shaky` uncertain turns out of `total`, the first the least certain of all."""
+    return [turn(f"SPEAKER_0{i % 2}", i * 5.0, f"Battuta {i}.",
+                 round(0.10 + i * 0.01, 2) if i < shaky else 0.99) for i in range(total)]
+
+
+@pytest.mark.parametrize("code,plain,listed", [
+    ("en", "30 of 60 turns are marked *(uncertain)*, too many for the mark to mean much.",
+     "The 10 most worth hearing of the 30 marked turns."),
+    ("it", "30 turni su 60 sono segnati come *(attribuzione incerta)*, troppi perché il segno "
+           "voglia dire molto.", "I 10 che più conviene riascoltare dei 30 turni segnati."),
+    ("es", "30 turnos de 60 están marcados como *(atribución incierta)*, demasiados para que "
+           "la marca diga mucho.",
+     "Los 10 que más conviene escuchar de los 30 turnos marcados."),
+])
+def test_when_most_of_it_is_uncertain_the_page_says_so_and_lists_the_worst(
+        code, plain, listed):
+    doc = source_doc(many_turns(30, 60), title="T", names=NAMED, language=code)
+    assert plain in bullet(doc, "attribution", code)
+    assert listed in doc
+    lines = check_lines(doc, code)
+    assert len(lines) == 10
+    # The ten with the most in doubt, and in the order they were said.
+    assert lines[0].startswith("- [00:00] ") and lines[-1].startswith("- [00:45] ")
+    # The line keeps its mark: whoever quotes it reads the line and not the header.
+    marker = export.words(code)["uncertain"]
+    assert sum(marker in ln for ln in transcript_lines(doc, code)) == 30
+
+
+def test_the_turns_to_hear_are_the_ones_with_most_at_stake():
+    """By confidence alone the list was ten times "Grazie", half of them nobody's."""
+    long_ones = [turn("SPEAKER_00", 100.0 * i, f"Discorso {i}.", 0.6, end=100.0 * i + 30)
+                 for i in range(10)]
+    words = [turn(None if i % 2 else "SPEAKER_01", 100.0 * i + 50, "Grazie.", 0.0)
+             for i in range(10)]
+    turns = sorted(long_ones + words, key=lambda t: t["start"])
+    doc = source_doc(turns, title="T", names=NAMED)
+    assert [ln.split(": ", 1)[1] for ln in check_lines(doc)] == [
+        f"Discorso {i}." for i in range(10)]
+
+
+def test_a_few_uncertain_turns_are_all_listed_as_before():
+    # A quarter exactly, and a short memo where one in three is still one turn to hear.
+    for shaky, total in ((15, 60), (3, 9)):
+        doc = source_doc(many_turns(shaky, total), title="T", names=NAMED)
+        assert f"{shaky} of {total} turns are marked *(uncertain)*." in bullet(doc, "attribution")
+        assert "too many for the mark" not in doc
+        assert len(check_lines(doc)) == shaky
+
+
+@pytest.mark.parametrize("code,said", [
+    ("en", "the voices were not separated, so nothing here says who is speaking."),
+    ("it", "le voci non sono state separate, quindi qui niente dice chi parla."),
+    ("es", "las voces no se separaron, así que aquí nada dice quién habla."),
+])
+def test_a_page_whose_voices_were_never_separated_says_so(code, said):
+    doc = source_doc([turn(None, 0, "Uno."), turn(None, 5, "Due.")], title="T", language=code,
+                     word_level=True)
+    assert said in bullet(doc, "attribution", code)
+    # And that nobody measured what is missing, or its silence reads as nothing missing.
+    assert bullet(doc, "not_transcribed", code).endswith(export.words(code)["not_counted"])
+
+
+@pytest.mark.usefixtures("a_model_behind_a_token")
+@pytest.mark.parametrize("missing, key", [
+    (export.NO_TOKEN, "voices_no_token"), (export.TOKEN_REFUSED, "voices_token_refused")])
+@pytest.mark.parametrize("code", ["en", "it", "es"])
+def test_a_page_without_voices_for_want_of_a_token_says_it_once(code, missing, key):
+    doc = source_doc([turn(None, 0, "Uno."), turn(None, 5, "Due.")], title="T", language=code,
+                     word_level=True, voices_missing=missing)
+    line = bullet(doc, "voices", code)
+    assert "scriba token hf_" in line and "{" not in line
+    # Up to the first gap, which holds the name of the model or its page.
+    said = export.words(code)[key].partition("{")[0]
+    assert len(said) > 40 and line.partition(": ")[2].startswith(said)
+    assert export.words(code)["not_separated"] not in doc
+
+
+@pytest.mark.parametrize("missing, why", [
+    (export.NO_TOKEN, "token_was_missing"), (export.TOKEN_REFUSED, "token_was_refused")])
+@pytest.mark.parametrize("code", ["en", "it", "es"])
+def test_the_same_page_asks_for_nothing_when_the_model_needs_no_token(code, missing, why):
+    """The recordings turned away before the model came with scriba."""
+    doc = source_doc([turn(None, 0, "Uno."), turn(None, 5, "Due.")], title="T", language=code,
+                     word_level=True, voices_missing=missing)
+    line, w = bullet(doc, "voices", code), export.words(code)
+    assert line.partition(": ")[2] == w["voices_run_again"].format(why=w[why])
+    assert "scriba token" not in line and "Settings" not in line
+    assert w["not_separated"] not in doc
+
+
+@pytest.mark.parametrize("code", ["en", "it", "es"])
+def test_the_names_that_found_no_voice_are_on_the_page(conversation, code):
+    one = source_doc(conversation, title="T", language=code, names_not_carried=["Bea Turchini"])
+    two = source_doc(conversation, title="T", language=code,
+                     names_not_carried=["Bea Turchini", "Rafiq Amaranto"])
+    w = export.words(code)
+    assert bullet(one, "names_not_carried", code).endswith(
+        w["names_not_carried_one"].format(names="Bea Turchini"))
+    assert bullet(two, "names_not_carried", code).endswith(
+        w["names_not_carried_many"].format(names="Bea Turchini, Rafiq Amaranto"))
+    assert w["names_not_carried"] not in source_doc(conversation, title="T", language=code)
+
+
+def test_two_spellings_of_one_name_are_one_participant():
+    doc = source_doc([turn("SPEAKER_00", 0, "Uno."), turn("SPEAKER_01", 5, "Due.")], title="T",
+                     names={"SPEAKER_00": "Jose", "SPEAKER_01": "Jos\u00e9"},
+                     speaker_stats={"SPEAKER_00": 60.0, "SPEAKER_01": 30.0})
+    assert bullet(doc, "participants") == "- **Participants**: Jose (01:30 of speech)"
+
+
+def test_subtitles_of_a_recording_with_no_voices_are_the_words_alone():
+    said = [{"start": 0.0, "end": 2.0, "text": "Uno."}, {"start": 2.0, "end": 4.0, "text": "Due."}]
+    assert srt(said) == ("1\n00:00:00,000 --> 00:00:02,000\nUno.\n\n"
+                         "2\n00:00:02,000 --> 00:00:04,000\nDue.\n")
+    assert vtt(said) == ("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nUno.\n\n"
+                         "00:00:02.000 --> 00:00:04.000\nDue.\n")
+    # One line of nobody's among others is a thing to know, and keeps its mark.
+    assert "[Unattributed] Due." in srt([{**said[0], "speaker": "SPEAKER_00"}, said[1]])
+
+
+def test_one_turn_nobody_was_given_is_not_a_page_without_voices(conversation):
+    doc = source_doc(conversation, title="T", names=NAMED)
+    assert "were not separated" not in doc
+
+
+# ---- the words without times, and the older recipe
+
+@pytest.mark.parametrize("code", LANGUAGES)
+def test_words_without_times_are_said_in_both_places_they_matter(code):
+    w = export.words(code)
+    doc = source_doc(quiet_talk(), title="T", names=NAMED, language=code, word_level=False,
+                     speech_seconds=60.0)
+    assert bullet(doc, "attribution", code) == f"- **{w['attribution']}**: {w['whole_lines']}"
+    assert bullet(doc, "not_transcribed", code) == (
+        f"- **{w['not_transcribed']}**: {w['no_word_times']} {w['again']}")
+
+
+@pytest.mark.parametrize("code", LANGUAGES)
+def test_an_older_recipe_is_said_beside_what_it_left_out(code):
+    w = export.words(code)
+    doc = source_doc(quiet_talk(), title="T", names=NAMED, language=code, word_level=True,
+                     untranscribed_seconds=18.0, speech_seconds=80.0,
+                     untranscribed_gaps=[[21.0, 39.0]], older_recipe=True)
+    line = bullet(doc, "not_transcribed", code)
+    assert line.endswith(f"00:21 (18 s). {w['older_recipe']} {w['again']}")
+
+
+def test_doing_it_again_is_asked_for_once():
+    doc = source_doc(quiet_talk(), title="T", names=NAMED, word_level=False,
+                     untranscribed_seconds=18.0, speech_seconds=80.0,
+                     untranscribed_gaps=[[21.0, 39.0]], older_recipe=True)
+    assert doc.count("Transcribe the recording again.") == 1
+
+
+def test_an_older_recipe_with_nothing_missing_is_nobody_s_business():
+    doc = source_doc(quiet_talk(), title="T", names=NAMED, word_level=True,
+                     untranscribed_seconds=0.0, speech_seconds=80.0, older_recipe=True)
+    assert bullet(doc, "not_transcribed") is None
+
+
+@pytest.mark.parametrize("code", LANGUAGES)
+def test_a_good_transcript_comes_out_with_nothing_added(code):
+    """The other half of every warning above: the page of a run that went well."""
+    doc = source_doc(quiet_talk(), title="T", names=NAMED, language=code, word_level=True,
+                     untranscribed_seconds=0.0, speech_seconds=70.0, untranscribed_gaps=[],
+                     language_doubt=None, other_languages=[], older_recipe=False)
+    w = export.words(code)
+    assert [ln.split("**")[1] for ln in doc.splitlines() if ln.startswith("- **")] == [
+        w["duration"], w["language"], w["participants"], w["note"]]
+    assert len(body_of(doc, code)) == 3
+
+
+# ---- the language
+
+@pytest.mark.parametrize("code,others,line", [
+    ("gl", ["es", "pt"], "- **Language**: gl (not sure, it could be es, pt. If it is wrong, so "
+                         "are the words: transcribe the recording again and say which "
+                         "language it is)"),
+    ("en", [], "- **Language**: en (not sure, the model was guessing. If it is wrong, so are "
+               "the words: transcribe the recording again and say which language it is)"),
+    ("it", ["es"], "- **Lingua**: it (non è sicura, potrebbe essere es. Se è sbagliata lo sono "
+                   "anche le parole: ritrascrivi la registrazione indicando la lingua)"),
+    ("es", ["gl"], "- **Idioma**: es (no es seguro, podría ser gl. Si está mal, también lo "
+                   "están las palabras: vuelve a transcribir la grabación indicando el "
+                   "idioma)"),
+    ("es", None, "- **Idioma**: es"),
+])
+def test_a_language_nobody_is_sure_of_is_not_stated_as_a_fact(code, others, line):
+    doc = source_doc(quiet_talk(), title="T", language=code, language_doubt=others)
+    assert bullet(doc, "language", code) == line
+
+
+@pytest.mark.parametrize("code,note", [
+    ("en", "*[00:44 to 01:02: this stretch was said in another language (fr) and what follows "
+           "is a translation; the words as they were said are in conversations/02.md]*"),
+    ("it", "*[da 00:44 a 01:02: questo tratto è stato detto in un'altra lingua (fr) e quella "
+           "che segue è una traduzione; le parole come sono state dette sono in "
+           "conversations/02.md]*"),
+    ("es", "*[de 00:44 a 01:02: este tramo se dijo en otro idioma (fr) y lo que sigue es una "
+           "traducción; las palabras tal como se dijeron están en conversations/02.md]*"),
+])
+def test_a_stretch_in_another_language_points_to_the_words_as_they_were_said(code, note):
+    doc = source_doc(quiet_talk(), title="T", names=NAMED, language=code,
+                     language_doubt=["fr"], other_languages=[
+                         {"start": 44.8, "end": 62.0, "language": "fr",
+                          "file": "conversations/02.md"}])
+    body = body_of(doc, code)
+    assert body[1] == note
+    assert body[2].endswith("Manca la voce dei trasporti.")
+    # The header names the languages, and no longer doubts what has been checked.
+    w = export.words(code)
+    assert bullet(doc, "language", code) == (
+        f"- **{w['language']}**: {code} {w['language_parts'].format(codes='fr')}")
+
+
+def test_a_stretch_whose_file_is_gone_is_still_marked():
+    doc = source_doc(quiet_talk(), title="T", names=NAMED, other_languages=[
+        {"start": 44.8, "end": 62.0, "language": "fr", "file": ""}])
+    assert body_of(doc)[1] == ("*[00:44 to 01:02: this stretch was said in another language "
+                               "(fr) and what follows is a translation]*")
+
+
+# ---- the shape
+
+def test_two_lines_of_the_same_speaker_do_not_run_together():
+    """Regression. Markdown joins consecutive lines, so the second time stamp of
+    somebody who paused and went on ended up in the middle of one paragraph."""
+    doc = source_doc([turn("SPEAKER_00", 0.0, "Uno."), turn("SPEAKER_00", 9.0, "Due.")],
+                     title="T", names=NAMED)
+    assert "Uno.\n\n**Ada Verdolini** [00:09]: Due.\n" in doc
+    assert "\n\n\n" not in doc
+
+
+def test_write_all_hands_the_page_what_the_job_knows(tmp_path, job):
+    job["meta"].update(language="en", language_doubt=["es"], word_level=False,
+                       older_recipe=True, untranscribed_seconds=30.0, speech_seconds=100.0,
+                       untranscribed_gaps=[[2.6, 32.6]])
+    source, data = write_all(tmp_path, STEM, ["source", "json"], **job)
+    doc = source.read_text()
+    w = export.words("en")
+    assert "it could be es" in doc and w["older_recipe"] in doc and w["whole_lines"] in doc
+    assert "nothing was transcribed]*" in doc
+    assert json.loads(data.read_text())["meta"]["language_doubt"] == ["es"]

@@ -58,13 +58,9 @@ struct ScribaApp: App {
             // them on. Reaching for the mouse to start something that then runs
             // for an hour is the wrong shape.
             CommandMenu("Transcribe") {
-                Button("Record a conversation") {
-                    NotificationCenter.default.post(name: .scribaRecord, object: nil)
+                RecordMenuItem(model: delegate.model, recorder: delegate.model.recorder) {
+                    openWindow(id: "main")
                 }
-                // Shift is not decoration: command-R is Refresh, and starting a
-                // recording by accident while reaching for it would be worse than
-                // the other way round.
-                .keyboardShortcut("r", modifiers: [.command, .shift])
                 Divider()
                 // The same words as the button at the bottom of the sidebar. It
                 // was "Start the queue" here and "Transcribe" in the window, and
@@ -73,13 +69,16 @@ struct ScribaApp: App {
                     NotificationCenter.default.post(name: .scribaStart, object: nil)
                 }
                 .keyboardShortcut("t", modifiers: .command)
-                Button("Stop") {
+                Button("Stop transcribing") {
                     NotificationCenter.default.post(name: .scribaStop, object: nil)
                 }
                 .keyboardShortcut(".", modifiers: .command)
             }
+            RecordingCommands()
             if WindowShot.isEnabled {
                 CommandGroup(after: .saveItem) {
+                    Button("Dress the window for a picture") { WindowShot.dress() }
+                    Button("Save a burst of pictures") { WindowShot.burst() }
                     Button("Save window as PNG") { WindowShot.save() }
                         .keyboardShortcut("p", modifiers: [.command, .option])
                 }
@@ -92,13 +91,38 @@ struct ScribaApp: App {
     }
 }
 
+/// Record, or Stop, whichever the title says. A view of its own because it has to
+/// be drawn again when the recording starts and ends, and the commands are not.
+///
+/// It talks to the model and not to the window: with the window closed there was
+/// nobody to hear it, or a recording started with nothing on screen to show it.
+struct RecordMenuItem: View {
+    let model: AppModel
+    @ObservedObject var recorder: Recorder
+    let showWindow: () -> Void
+
+    var body: some View {
+        Button(recorder.isRecording ? "Stop recording" : "Record a conversation") {
+            if recorder.isRecording {
+                if model.accepts(.stop) { model.closeRecording() }
+            } else if model.accepts(.start) {
+                showWindow()
+                Task { await model.startRecording() }
+            }
+        }
+        // Shift is not decoration: command-R is Refresh, and starting a recording by
+        // accident while reaching for it would be worse than the other way round.
+        .keyboardShortcut("r", modifiers: [.command, .shift])
+        .disabled(recorder.isStarting)
+    }
+}
+
 extension Notification.Name {
     /// Posted by the menu commands. The window listens; the menu items do not need
     /// to know anything about the queue.
     static let scribaRefresh = Notification.Name("dev.nerelli.scriba.refresh")
     static let scribaStart = Notification.Name("dev.nerelli.scriba.start")
     static let scribaStop = Notification.Name("dev.nerelli.scriba.stop")
-    static let scribaRecord = Notification.Name("dev.nerelli.scriba.record")
 }
 
 /// Owns what has to outlive the window, and sees the app out.
@@ -132,32 +156,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
-    /// A recording is closed by an async stop, and the main thread cannot wait
-    /// for it: the stop runs on the main actor, so waiting for it here is waiting
-    /// for oneself, and three seconds later the app exited with the file still
-    /// open. Say the app will answer later, and answer when the file is closed.
+    /// The recording is closed and queued before the answer, here and now. The quit
+    /// used to answer later, because the stop waited for the live text, and after
+    /// eight seconds it left whatever had happened to the file. Nothing in the stop
+    /// waits any more: only a save of names is answered for later.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // The run goes at once, whatever else is still being closed.
-        model.engine.terminateChild()
-        guard model.recorder.isRecording else { return .terminateNow }
-        Task {
-            await model.stopRecording()
-            answerQuit()
+        if model.recorder.isRecording {
+            model.closeRecording()
+            // The row that says where the recording is was written a moment ago,
+            // and the process is about to end.
+            UserDefaults.standard.synchronize()
         }
-        // A speech model that never finishes must not keep the app from quitting.
+        model.engine.terminateChild()
+        // Names being saved are waited for. The engine needs a few seconds only to
+        // start, and a quit pressed right after Save used to kill it before it had
+        // written anything: what had been typed was gone, and nothing said so.
+        guard model.engine.isNaming else { return .terminateNow }
+        quits += 1
+        let quit = quits
         Task {
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            answerQuit()
+            // A save that was refused keeps the app open: the names are still in
+            // their fields, under an alert with the reason.
+            let saved = await model.engine.namesSaved()
+            answerQuit(quit, leave: saved)
+        }
+        // An engine that never finishes must not keep the app from quitting.
+        Task {
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            answerQuit(quit, leave: true)
         }
         return .terminateLater
     }
 
-    private var answered = false
+    /// Which quit is being answered: one can be called off, and what it left
+    /// waiting must not answer the next.
+    private var quits = 0
+    private var answered = 0
 
-    private func answerQuit() {
-        guard !answered else { return }
-        answered = true
-        NSApp.reply(toApplicationShouldTerminate: true)
+    private func answerQuit(_ quit: Int, leave: Bool) {
+        guard quit == quits, answered < quit else { return }
+        answered = quit
+        NSApp.reply(toApplicationShouldTerminate: leave)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -173,15 +212,14 @@ struct SettingsView: View {
     @AppStorage(Engine.studioVoiceKey) private var studioVoice = false
     @AppStorage(Engine.studioVoiceIntensityKey) private var studioVoiceIntensity = 0.5
     @AppStorage(Engine.layerMixKey) private var layerMix = 0.5
-    @State private var token = ""
-    @State private var tokenState: TokenState = .unknown
+    @State private var oldToken: OldToken = .absent
 
-    enum TokenState: Equatable {
-        case unknown, present, saved, missing, failed(String)
-        /// A token is there and the Keychain would not remove it.
+    /// The token saved here when separating the voices took one. It is no longer read,
+    /// and a secret with no use is worth offering to remove.
+    enum OldToken: Equatable {
+        case absent, stored, removing
+        /// The Keychain would not remove it.
         case stuck(String)
-        /// The Keychain is being asked, with the word for what is happening.
-        case working(String)
     }
 
     private var engineFolderState: String {
@@ -191,7 +229,7 @@ struct SettingsView: View {
             return "No folder there. Leave it as it is if you installed scriba with "
                  + "pip: this only matters when you are running it from a clone."
         }
-        return FileManager.default.fileExists(atPath: engine + "/scriba/cli.py")
+        return Engine.holdsPackage(engine)
             ? "Found." : "Folder found, but no scriba package inside it."
     }
 
@@ -199,16 +237,24 @@ struct SettingsView: View {
         Form {
             Section("Engine") {
                 TextField("Python interpreter", text: $python)
-                    .onChange(of: python) { _, v in Engine.pythonPath = v }
-                Text(FileManager.default.isExecutableFile(atPath: python)
+                    // Kept once it is there, or on Return. Kept at every letter, a
+                    // recording that ended while somebody was typing started the next
+                    // with half a path, and the whole batch failed in a second.
+                    .onChange(of: python) { _, v in
+                        if Engine.isInterpreter(v) { Engine.pythonPath = v }
+                    }
+                    .onSubmit { Engine.pythonPath = python }
+                Text(Engine.isInterpreter(python)
                      ? "Found."
                      : "Not found. It has to be the python from the conda environment where whisperx is installed.")
                     .font(.caption)
-                    .foregroundStyle(FileManager.default.isExecutableFile(atPath: python)
-                                     ? Color.secondary : Color.red)
+                    .foregroundStyle(Engine.isInterpreter(python) ? Color.secondary : Color.red)
 
                 TextField("scriba package folder", text: $engine)
-                    .onChange(of: engine) { _, v in Engine.enginePath = v }
+                    .onChange(of: engine) { _, v in
+                        if Engine.holdsPackage(v) { Engine.enginePath = v }
+                    }
+                    .onSubmit { Engine.enginePath = engine }
                 // This one is the process working directory, so a wrong value
                 // fails before Python is reached and the error blames the
                 // interpreter. It used to be the field without validation, which
@@ -248,99 +294,37 @@ struct SettingsView: View {
                      + "first. Both are transcribed, weighed as this says.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("pyannote token") {
-                // A secure field, and the value never leaves this window: it goes
-                // to the `security` tool on its standard input, never in an
-                // argument list or the environment, where other processes could
-                // read it. The old instruction here was to type `scriba token
-                // hf_...` into a terminal, which leaves the secret in the shell
-                // history.
-                SecureField("hf_…", text: $token)
-                    .onSubmit(saveToken)
-                    .disabled(busy)
-                HStack {
-                    Button("Save in the Keychain", action: saveToken)
-                        .disabled(busy || token.trimmingCharacters(in: .whitespaces).isEmpty)
-                    if tokenHere {
-                        Button("Remove", action: removeToken)
-                            .disabled(busy)
+            // Nothing at all for whoever never had one: there is nothing to set up.
+            if oldToken != .absent {
+                Section("Hugging Face token") {
+                    Button("Remove it from the Keychain", action: removeToken)
+                        .disabled(oldToken == .removing)
+                    if case .stuck(let why) = oldToken {
+                        Text(why).font(.caption).foregroundStyle(.red)
+                    } else {
+                        Text("Scriba no longer needs the token saved here: the model that "
+                             + "separates the voices comes with it. Keep the token only if "
+                             + "you use another model from a terminal, with "
+                             + "SCRIBA_DIARIZATION_MODEL.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                    Spacer()
                 }
-                Text(tokenMessage)
-                    .font(.caption)
-                    .foregroundStyle(tokenColour)
             }
         }
         .formStyle(.grouped)
         .frame(width: 520, height: 640)
-        .onAppear { tokenState = Keychain.hasToken() ? .present : .missing }
+        .onAppear { oldToken = Keychain.hasToken() ? .stored : .absent }
     }
 
-    private var tokenHere: Bool {
-        switch tokenState {
-        case .present, .saved, .stuck: return true
-        default: return false
-        }
-    }
-
-    private var busy: Bool {
-        if case .working = tokenState { return true }
-        return false
-    }
-
-    /// Says "no token" only when the Keychain no longer has one. This used to
-    /// change the message whatever the Keychain answered.
-    ///
-    /// Both of these wait for the `security` tool off the main thread: if the
-    /// Keychain ever asks the person something, the window stays alive while it
-    /// waits, and says so.
+    /// The section goes away only when the Keychain no longer has a token, whatever the
+    /// tool answered. It is waited for off the main thread: if the Keychain ever asks the
+    /// person something, the window stays alive meanwhile.
     private func removeToken() {
-        guard !busy else { return }
-        token = ""
-        tokenState = .working("Removing the token…")
+        guard oldToken != .removing else { return }
+        oldToken = .removing
         Task {
             let why = await Keychain.inBackground { Keychain.forget() }
-            tokenState = why.map { .stuck($0) } ?? .missing
-        }
-    }
-
-    private func saveToken() {
-        guard !busy else { return }
-        let value = token
-        tokenState = .working("Saving the token…")
-        Task {
-            let problem = await Keychain.inBackground { Keychain.save(value) }
-            if let problem {
-                tokenState = .failed(problem)
-            } else {
-                // Clear the field on success. Leaving the token sitting in a window
-                // that anybody walking past can reveal is the thing this section
-                // exists to avoid.
-                token = ""
-                tokenState = .saved
-            }
-        }
-    }
-
-    private var tokenMessage: String {
-        switch tokenState {
-        case .unknown: return ""
-        case .present: return "A token is stored. Type a new one to replace it."
-        case .saved: return "Saved. Diarization will work on the next run."
-        case .missing:
-            return "No token yet. Without one the recordings are transcribed but not "
-                 + "separated by speaker. Get one from huggingface.co/settings/tokens "
-                 + "and accept the conditions on pyannote/speaker-diarization-community-1."
-        case .failed(let why), .stuck(let why), .working(let why): return why
-        }
-    }
-
-    private var tokenColour: Color {
-        switch tokenState {
-        case .failed, .stuck: return .red
-        case .saved, .present: return .secondary
-        default: return .secondary
+            oldToken = why.map { .stuck($0) } ?? .absent
         }
     }
 }

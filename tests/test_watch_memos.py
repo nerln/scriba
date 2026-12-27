@@ -116,7 +116,7 @@ def test_the_inbox_is_an_ordinary_folder_under_our_own_data(monkeypatch, tmp_pat
     """Which is the whole point of the mirror.
 
     Reading Apple's library needs Full Disk Access. Rather than granting that to
-    whatever runs scriba, which in practice means a Python interpreter and every
+    whatever runs scriba, which means a Python interpreter and every
     package ever installed beside it, a separate application holds the permission
     and copies here. This folder needs nothing.
     """

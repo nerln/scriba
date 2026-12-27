@@ -136,6 +136,24 @@ struct LibraryTests {
         #expect(found.map { $0.url.lastPathComponent } == ["a.m4a", "b.m4a", "z.m4a"])
     }
 
+    @Test("numbers are read as numbers: 2 before 10")
+    func sortedLikeTheFinder() throws {
+        let root = Self.tree { root in
+            for i in [10, 2, 1] { Self.file(root, "Recording \(i).m4a") }
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(Library.recordings(under: root).map { $0.url.lastPathComponent }
+                == ["Recording 1.m4a", "Recording 2.m4a", "Recording 10.m4a"])
+    }
+
+    @Test("audio the engine does not open is not accepted here either")
+    func onlyWhatTheEngineReads() {
+        // Sound for macOS, and not in the engine's list (audio.py, AUDIO_EXTS).
+        #expect(!Library.isRecording(URL(fileURLWithPath: "/nowhere/talk.au")))
+        #expect(Library.isRecording(URL(fileURLWithPath: "/nowhere/talk.caf")))
+        #expect(Library.isRecording(URL(fileURLWithPath: "/nowhere/TALK.M4A")))
+    }
+
     @Test("a limit stops a home folder from becoming a queue of thousands")
     func limits() throws {
         let root = Self.tree { root in

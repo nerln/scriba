@@ -16,11 +16,12 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from scriba import export, naming  # noqa: E402
+from scriba import diarize, export, naming  # noqa: E402
 
 # Stand-in data, deliberately not taken from any real recording. Two named speakers,
 # one unnamed, one borderline registry match, so every branch of every template runs.
@@ -51,7 +52,16 @@ META = {
     "source_file": "team-sync.m4a",
     "speaker_stats": SPEECH,
     "unresolved": ["Voice 3"],
+    "untranscribed_seconds": 40.0, "speech_seconds": 900.0,
+    "untranscribed_gaps": [[36.0, 60.0], [300.0, 316.0]],
+    "other_languages": [{"start": 27.0, "end": 28.0, "language": "fr",
+                         "file": "conversations/02.md"}],
+    "word_level": False, "older_recipe": True,
+    "names_not_carried": ["Dana", "Ray"],
 }
+# The lines a page has only when something went wrong, and never beside the ones above.
+BAD_DAY = {"language_doubt": ["es"], "other_languages": [], "speech_seconds": 0.0,
+           "untranscribed_seconds": 0.0, "untranscribed_gaps": []}
 
 
 def main() -> int:
@@ -68,6 +78,25 @@ def main() -> int:
             turns=TURNS, segments=TURNS, names=NAMES, meta=meta,
             matches=[{"speaker": k, **v} for k, v in MATCHES.items()],
         )
+
+        silent = [{**t, "speaker": None} for t in TURNS]
+        for name, missing, turns in (
+                ("no-voices", "", silent), ("no-token", export.NO_TOKEN, silent),
+                ("refused-token", export.TOKEN_REFUSED, silent),
+                ("poor-voices", "", [{**t, "start": t["start"] + 40 * n, "confidence": 0.3}
+                                     for n in range(4) for t in TURNS])):
+            written += export.write_all(
+                tmp, f"team-sync-{code}-{name}", ["source"], turns=turns, segments=turns,
+                names=NAMES, meta={**meta, **BAD_DAY, "voices_missing": missing}, matches=[])
+
+        # The two about a token again, with a model that still asks for one.
+        with mock.patch.object(diarize, "DIARIZATION_MODEL", "somebody/a-model"):
+            for name, missing in (("their-token", export.NO_TOKEN),
+                                  ("their-token-refused", export.TOKEN_REFUSED)):
+                written += export.write_all(
+                    tmp, f"team-sync-{code}-{name}", ["source"], turns=silent,
+                    segments=silent, names=NAMES,
+                    meta={**meta, **BAD_DAY, "voices_missing": missing}, matches=[])
 
     profiles = naming.build_profiles(TURNS, SPEECH, "en", MATCHES)
     briefing = tmp / "who-is-who.md"

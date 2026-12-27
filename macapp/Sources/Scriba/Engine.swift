@@ -60,6 +60,14 @@ final class Engine: ObservableObject {
 
     private var process: Process?
 
+    /// The engine's standard input, kept open for as long as the app lives.
+    private var lifeline: Pipe?
+
+    /// Which launch is the current one. A process that was stopped takes a moment
+    /// to end, and by then another may have started and been stopped as well: what
+    /// the first one still has to say belongs to nobody.
+    private var generation = 0
+
     /// Set while a stop the user asked for is in flight.
     ///
     /// Terminating the child makes it exit non-zero, which is indistinguishable
@@ -116,6 +124,23 @@ final class Engine: ObservableObject {
         return chosen.count > 90 ? String(chosen.prefix(88)) + "…" : chosen
     }
 
+    /// Why a run ended by a signal nobody here sent ended. The engine could not
+    /// say, so the row used to show the last thing it had printed, a line about the
+    /// diarization going well, or the reason an older run had failed for.
+    nonisolated static func killed(by signal: Int32) -> String {
+        let again = "\nTry again: the stages already done are not done again."
+        switch signal {
+        case SIGKILL:
+            return "The system stopped the engine, most likely for lack of memory."
+                + "\nClose what you are not using and try again: the stages already done "
+                + "are not done again."
+        case SIGTERM, SIGINT, SIGHUP:
+            return "The engine was told to stop from outside Scriba." + again
+        default:
+            return "The engine crashed (signal \(signal))." + again
+        }
+    }
+
     // MARK: - configuration
 
     /// Where the Python interpreter with scriba installed lives.
@@ -162,8 +187,18 @@ final class Engine: ObservableObject {
         return args
     }
 
-    static var isConfigured: Bool {
-        FileManager.default.isExecutableFile(atPath: pythonPath)
+    static var isConfigured: Bool { isInterpreter(pythonPath) }
+
+    /// A file that can be run. A folder passes the system's own question, so every
+    /// slash typed on the way to the interpreter was "Found."
+    nonisolated static func isInterpreter(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
+            && !isDir.boolValue && FileManager.default.isExecutableFile(atPath: path)
+    }
+
+    nonisolated static func holdsPackage(_ folder: String) -> Bool {
+        FileManager.default.fileExists(atPath: folder + "/scriba/cli.py")
     }
 
     /// Whether the working directory we are about to hand the process exists.
@@ -176,6 +211,13 @@ final class Engine: ObservableObject {
         var isDir: ObjCBool = false
         let there = FileManager.default.fileExists(atPath: enginePath, isDirectory: &isDir)
         return there && isDir.boolValue
+    }
+
+    /// Where every engine process starts from: the package folder, or the home when
+    /// there is no such folder. Somebody who installed with pip has none, and a
+    /// process given a folder that is not there does not start at all.
+    static var workingFolder: URL {
+        URL(fileURLWithPath: isEngineFolderUsable ? enginePath : NSHomeDirectory())
     }
 
     /// Mirrors ERR_NO_TOKEN in scriba/pipeline.py. The one string that genuinely
@@ -207,6 +249,10 @@ final class Engine: ObservableObject {
         // a job, nothing else groups forty files all called "Recording 12".
         if !collection.isEmpty { args += ["--collection", collection] }
         args += Self.iPhoneArguments
+        // The row shows every choice there is, so what it says is all of them:
+        // "Detect automatically" means detect, also on a recording an earlier run
+        // was told the language of.
+        args.append("--as-given")
         launch(args, on: file, startingPhase: .preparing, onFinish: onFinish)
     }
 
@@ -260,6 +306,8 @@ final class Engine: ObservableObject {
 
     private func launch(_ args: [String], on file: URL, startingPhase: Phase,
                         onFinish: ((Outcome) -> Void)? = nil) {
+        generation += 1
+        let mine = generation
         isRunning = true
         wasCancelled = false
         errorText = nil
@@ -275,8 +323,7 @@ final class Engine: ObservableObject {
         // Fall back to the home directory rather than a folder that is not there.
         // The default points at a clone, and somebody who installed with pip has
         // no clone, so the run failed with a message about the interpreter.
-        proc.currentDirectoryURL = URL(fileURLWithPath:
-            Self.isEngineFolderUsable ? Self.enginePath : NSHomeDirectory())
+        proc.currentDirectoryURL = Self.workingFolder
 
         var env = ProcessInfo.processInfo.environment
         env["PYTHONPATH"] = Self.enginePath
@@ -289,11 +336,23 @@ final class Engine: ObservableObject {
         // specific and wrong thing to say about a file that plays fine, and it
         // only happened for people who did not start the app from a terminal.
         let extraPath = [URL(fileURLWithPath: Self.pythonPath).deletingLastPathComponent().path,
-                         "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+                         "/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin",
+                         "/usr/bin", "/bin"]
         env["PATH"] = (extraPath + [env["PATH"] ?? ""]).joined(separator: ":")
         env["TOKENIZERS_PARALLELISM"] = "false"
         env["SCRIBA_MARKERS"] = "1"
         env["OMP_NUM_THREADS"] = String(max(ProcessInfo.processInfo.activeProcessorCount / 2, 1))
+        // A pipe nothing is ever written to. The app holds the other end, so the
+        // engine reads the end of it when the app is gone, by a crash or a force
+        // quit too, and stops. Not for a save of names, which finishes by itself.
+        if !isNaming {
+            let lifeline = Pipe()
+            // No child may hold the end that has to close, or it never would.
+            _ = fcntl(lifeline.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC)
+            proc.standardInput = lifeline
+            self.lifeline = lifeline
+            env["SCRIBA_LIFELINE"] = "1"
+        }
         proc.environment = env
 
         let outPipe = Pipe(), errPipe = Pipe()
@@ -326,7 +385,10 @@ final class Engine: ObservableObject {
                 // again at once, for ever, until somebody removes it.
                 if ended { handle.readabilityHandler = nil }
                 guard !lines.isEmpty else { return }
-                Task { @MainActor in self?.ingest(lines) }
+                Task { @MainActor in
+                    guard self?.generation == mine else { return }
+                    self?.ingest(lines)
+                }
             }
         }
 
@@ -342,8 +404,11 @@ final class Engine: ObservableObject {
                 // to the process that was killed. Letting it run marked the new
                 // run as failed and cleared the state out from under it; letting
                 // it read its tail first wrote the killed run's last line into
-                // the new run's progress.
-                guard self?.process == nil || self?.process === p else { return }
+                // the new run's progress. Asked by launch and not by process: two
+                // stopped runs both leave no process, the first one's end used up
+                // the note that it was a stop, and the second read as a failure
+                // with "Exit code 15" for a reason.
+                guard self?.generation == mine else { return }
                 self?.ingest(tail)
                 self?.isRunning = false
                 self?.process = nil
@@ -362,6 +427,11 @@ final class Engine: ObservableObject {
                     self?.reload(file: file)
                 } else {
                     self?.phase = .failed
+                    if p.terminationReason == .uncaughtSignal, self?.failureReason == nil {
+                        let why = Self.killed(by: p.terminationStatus)
+                        self?.failureReason = why
+                        self?.errorText = why
+                    }
                     // Always something. The old version tested for nil, and an
                     // empty log produced an empty string, so the alert came up
                     // with a title, a Close button and no text at all. Not when
@@ -392,7 +462,9 @@ final class Engine: ObservableObject {
     }
 
     func cancel() {
-        guard isRunning else { return }
+        // A save of names is not a run to call off: it is over in seconds, and
+        // stopped halfway it loses what somebody typed.
+        guard isRunning, !isNaming else { return }
         wasCancelled = true
         process?.terminate()
         process = nil
@@ -413,11 +485,21 @@ final class Engine: ObservableObject {
     /// longer while it closes a recording, and the run ending then looked like a
     /// failure: the queue marked the row failed and, in a batch, started the next
     /// recording with nobody left to stop it.
+    ///
+    /// Not a save of names. The quit waits for it (`namesSaved`), and if it takes
+    /// too long the engine finishes it on its own, with no window.
     func terminateChild() {
-        guard let p = process else { return }
+        guard let p = process, !isNaming else { return }
         wasCancelled = true
         p.terminate()
         process = nil
+    }
+
+    /// Wait for the save of names that is going on. False when it did not go
+    /// through, which leaves its reason in `errorText`.
+    func namesSaved() async -> Bool {
+        while isNaming { try? await Task.sleep(nanoseconds: 50_000_000) }
+        return phase != .failed
     }
 
     /// The reason a line carries, if it is the engine saying why a run failed.
@@ -447,7 +529,7 @@ final class Engine: ObservableObject {
 
     /// Lines, whole ones, from either pipe. Cutting the bytes into lines is the
     /// reader's job (PipeReader), so a line arrives here complete and in one
-    /// piece however the operating system happened to hand it over.
+    /// piece, whatever pieces the operating system handed over.
     private func ingest(_ lines: [String]) {
         var newestPhase: Phase?
         var newestLine: String?
@@ -576,6 +658,24 @@ final class Engine: ObservableObject {
         speakers = Self.buildSpeakers(from: info)
     }
 
+    /// Reads the folder of `seen` again, shows what is in it now, and says whether that is
+    /// what `seen` holds: the same turns, under the same names. A run or a `scriba name` in
+    /// a terminal changes the folder and tells nobody here, and a name sent then lands on
+    /// whoever has that label by now, or over one just given.
+    func isStillAsRead(_ seen: JobInfo) -> Bool {
+        load(jobDir: seen.jobDir, source: seen.source)
+        guard let now = info, now.turns == seen.turns else { return false }
+        return Self.buildSpeakers(from: now).map(\.name) == Self.buildSpeakers(from: seen).map(\.name)
+    }
+
+    /// What a press of Save sends, or nil when the folder is not what the window was showing
+    /// and nothing may be sent.
+    func namesForSave(typed: [String: String], seen: JobInfo) -> [String: String]? {
+        // Before the folder is read again, which puts other voices in `speakers`.
+        let names = namesToSave(typed: typed, speakers: speakers)
+        return isStillAsRead(seen) ? names : nil
+    }
+
     /// Read the job state, off the main thread.
     ///
     /// This used to run the subprocess and wait for it right here, on the main actor.
@@ -587,12 +687,13 @@ final class Engine: ObservableObject {
         isLoadingState = true
         let python = Self.pythonPath
         let root = Self.enginePath
+        let folder = Self.workingFolder
 
         Task.detached(priority: .userInitiated) {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: python)
             proc.arguments = ["-m", "scriba.cli", "info", file.path]
-            proc.currentDirectoryURL = URL(fileURLWithPath: root)
+            proc.currentDirectoryURL = folder
             var env = ProcessInfo.processInfo.environment
             env["PYTHONPATH"] = root
             proc.environment = env
